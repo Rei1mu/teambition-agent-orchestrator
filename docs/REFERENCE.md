@@ -236,39 +236,6 @@ tba gitbutler clear      :: 清掉手选路径，回到自动检测
 - 缺 GitButler/git 时，任何 `tba` 命令都会先打印引导再退出；排查问题可用 `TBA_SKIP_GITBUTLER=1` 强制跳过。
 - 窗口里 **设置页** 有一张 GitButler 状态卡（版本 + 来源 + 一键安装 + 指定位置），悬停版本号可看完整路径。它原来置顶在项目列表上方，一占就是小半屏，现在搬进设置；只有**缺件时**项目页顶部才留一行橙字提醒 + 「去设置」。窗口是全局的，「当前目录配没配」不在窗口里判断——真正用到 `but` 的是 `tba git`，它按你执行命令的那个项目目录自己判断（普通仓库走 git，GitButler 项目走 `but commit`）。
 
-## 离线模式（不用 Teambition）
-
-> 两个东西别混：
-> - **全局离线**（本节）：整台机器都不用 Teambition，窗口和所有命令都走本地缓存。
-> - **命令级直连 `tba go -off <任务>`**（见「一句话开工」一节）：只让**这一条命令**不走
->   Teambition 的任务/等待流程，直接在对话框里交互。日常更常用的是这个。
-
-`data/config.toml` 里 `offline = true`，或环境变量 `TBA_OFFLINE=1`（`=0` 强制关，优先级高于配置）。
-打开后**完全不连 Teambition**，也不需要 token：
-
-| 能力 | 离线时 |
-|---|---|
-| 项目列表 | 读上次同步的缓存（`data/projects_cache.json`） |
-| 项目能力（tb skill） | 读缓存 `data/projects/<id>/skills.json`；勾选照常生效 |
-| 通用能力（`data/caps.toml`） | 本来就在本地，完全可用 |
-| 开工文案 / 复制文案 | **照常生成**——拼装全在本地，不依赖云端 |
-| 领任务 / done / ask / wait / 刷新项目 | 不可用，命令直接说明原因 |
-| 编辑/新建/删除 skill | 不可用（要写云端），按钮在窗口里置灰 |
-
-**缓存是联网时自动写的**：`tba projects`、`tba skills`、窗口打开项目时都会顺手落一份。
-所以第一次用某个项目前，先联网打开过一次。
-
-窗口里切换：**设置页 → 离线模式**（勾上立刻生效，不用重启）。
-侧栏和标题旁会出现橙色「离线」标记。
-
-```bat
-set TBA_OFFLINE=1 && tba projects          :: 读缓存的项目列表
-set TBA_OFFLINE=1 && tba skills --project <id>
-```
-
-> 离线时点需要联网的操作会直接报一句 `当前是离线模式…`，并列出本地还能用的命令，
-> 而不是让人对着「token 无效」猜。
-
 ## 快速开始
 
 第一次使用要先拿 Teambition 访问令牌。
@@ -442,7 +409,6 @@ tba done <claim_id>                 :: 已解决 + 列「已解决」
 tba close <claim_id>                :: 关闭（→ 已完成）+ 列「已完成」
 tba release <claim_id> --reason "…"  :: 主动放弃：未完成 + 列「未完成」
 tba show <链接|task_id>              :: 查一条任务真实的状态 + 看板列 + 是否完成
-tba status                          :: 台账（含心跳年龄）
 tba sweep                           :: 手动回收心跳超时的会话
 ```
 
@@ -918,7 +884,7 @@ tba ensure-project --dry-run
 | git 仓库根目录名 | `mcp` |
 | 当前目录名（最弱，经常是 `code` / `tmp` / 工具名） | `workspace` |
 
-同时标出 Teambition 里是否已有同名（新建 / 复用 / 有多个同名），离线则标「未核对」。
+同时标出 Teambition 里是否已有同名（新建 / 复用 / 有多个同名）；连不上时标「未核对」，不拦流程。
 agent 必须把这份**原样列给用户**，由用户挑一个，再跑 `tba ensure-project --name "<选定的名字>"`。
 只有一个候选也要问一次。
 

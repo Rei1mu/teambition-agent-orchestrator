@@ -1,6 +1,7 @@
-use crate::config::{Config, Switches, TbMemory};
+use crate::config::{Config, Switches, TbMemory, STAGE_CLOSED, STAGE_DONE, STAGE_DOING, STAGE_TODO, STAGE_WAIT};
 use serde::{Deserialize, Serialize};
 
+use std::collections::HashMap;
 use std::path::PathBuf;
 
 // 领任务台账的一条记录。
@@ -14,16 +15,8 @@ pub struct Claim {
     pub stage_to: String,
     pub agent: String,
     pub cwd: String,
-    // 生命周期状态：
-    //   running  - agent 正在干（进行中 + 列2），参与心跳超时判定
-    //   waiting  - 已向用户提问，等回复（未完成 + 列2），**永不超时回收**
-    //   done     - 已解决（列3）
-    //   closed   - 关闭（列4）
-    //   reverted - 会话异常断开，已被 sweep 回滚（未完成 + 列1）
-    //   released - agent 主动放弃（未完成 + 列1）
-    //   failed   - 记账后移动状态失败
-    // 兼容旧台账：早期版本写的是 claimed，等价于 running。
-    pub state: String,
+    // 生命周期由 Teambition 阶段名 stage_to 表达（进行中/待回复/已解决/已完成/未完成），
+    // 不再另存本地 state。旧台账 JSON 里的 state 字段由 serde 自动忽略。
     pub created_at: String,
     pub updated_at: String,
     #[serde(default)]
@@ -38,23 +31,71 @@ pub struct Claim {
     // 认领时任务所在的看板列名（回滚时回到这里，通常是队列列）。
     #[serde(default)]
     pub tasklist_from: String,
-    // 提问时间。tb reply 只读这个时间点之后的用户评论。
-    #[serde(default)]
-    pub ask_at: String,
     // 提的问题原文。留档，也用于在会话里回显。
     #[serde(default)]
     pub question: String,
 }
 
+// aN -> task_id / 子代理 session 的本地绑定。
+// 不依赖 claim：claim 台账可能被清理，tag 映射必须独立存活。
+// 落盘 data/tag-map.json（与 data/briefs、data/lead-sessions 同目录）。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct TagBinding {
+    #[serde(default)]
+    pub task_id: String,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub project_id: String,
+    #[serde(default)]
+    pub created_at: String,
+}
+
+// 邮件水位 + 会话绑定的合并状态。键是 Teambition task_id（历史 clm-... 只读兼容）。
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct TaskState {
+    #[serde(default)]
+    pub session: String,
+    #[serde(default)]
+    pub uid: u64,
+    #[serde(default)]
+    pub uidvalidity: u32,
+    // 提问时间（rfc3339）。wait/reply 只读这个时间点之后的用户评论。
+    // 按 task_id 键存这里，跟邮件水位同一份文件、同一次原子写。
+    #[serde(default)]
+    pub ask_at: String,
+    // 子代理标签（aN / agent-N）。替代旧的 claim.note 存 tag。
+    #[serde(default)]
+    pub tag: String,
+    // 远端拒绝 parentTaskId 时本地记下的父任务 id（供 lead 回 1 联动收尾）；
+    // 正常挂父不写这里，远端 task.query 是权威来源。
+    #[serde(default)]
+    pub parent: String,
+    // lead collect 暂存的单个子任务结论：先记下、不立刻上报，等批量收齐再写一条 lead report。
+    #[serde(default)]
+    pub collect_staged: bool,
+    #[serde(default)]
+    pub collect_reported: bool,
+    #[serde(default)]
+    pub collect_tag: String,
+    #[serde(default)]
+    pub collect_note: String,
+}
+
 impl Claim {
-    // 是否还占着任务（running / waiting）。占着的任务不能被别人重复领。
-    pub fn is_active(&self) -> bool {
-        matches!(self.state.as_str(), "running" | "waiting" | "claimed")
+    // 是否还占着任务（阶段=进行中/待回复）。占着的任务不能被别人重复领。
+    pub fn active(&self) -> bool {
+        matches!(self.stage_to.as_str(), STAGE_DOING | STAGE_WAIT)
     }
 
-    // 是否正在执行（只有 running 参与心跳超时判定）。
-    pub fn is_running(&self) -> bool {
-        matches!(self.state.as_str(), "running" | "claimed")
+    // 是否正在执行（只有进行中参与心跳超时判定）。
+    pub fn running(&self) -> bool {
+        self.stage_to == STAGE_DOING
+    }
+
+    // 是否已收尾（已解决/已完成）。
+    pub fn ended(&self) -> bool {
+        matches!(self.stage_to.as_str(), STAGE_DONE | STAGE_CLOSED)
     }
 
     // 心跳时间。旧台账没有这个字段，退回 updated_at / created_at。
@@ -72,18 +113,6 @@ impl Claim {
 #[derive(Clone)]
 pub struct Store {
     pub root: PathBuf,
-}
-
-// 台账独占锁的持有者。Drop 时释放；进程崩溃时由操作系统自动释放，
-// 所以不会留下「僵尸锁文件」把后续所有命令卡死。
-pub struct ClaimLock {
-    file: std::fs::File,
-}
-
-impl Drop for ClaimLock {
-    fn drop(&mut self) {
-        let _ = self.file.unlock();
-    }
 }
 
 // 共享记忆目录的写锁持有者。同样是 OS 文件锁，Drop 或进程退出时自动释放。
@@ -113,18 +142,6 @@ pub fn age_secs(ts: &str) -> i64 {
         }
         Err(_) => 0,
     }
-}
-
-pub fn new_id(prefix: &str) -> String {
-    use std::sync::atomic::{AtomicU64, Ordering};
-    use std::time::{SystemTime, UNIX_EPOCH};
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let n = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let c = COUNTER.fetch_add(1, Ordering::Relaxed);
-    format!("{}-{:x}-{:x}", prefix, n, c)
 }
 
 impl Store {
@@ -192,7 +209,25 @@ impl Store {
                 if line.is_empty() {
                     continue;
                 }
-                if let Ok(c) = serde_json::from_str::<Claim>(line) {
+                // 旧台账的 state 字段只读兼容：映射到 Teambition 阶段名后就不必再存。
+                // 这样历史 reverted/released/failed 不会因 stage_to 还停在「进行中」被误判为活动。
+                let legacy = serde_json::from_str::<serde_json::Value>(line)
+                    .ok()
+                    .and_then(|v| v.get("state").and_then(|s| s.as_str()).map(str::to_string));
+                if let Ok(mut c) = serde_json::from_str::<Claim>(line) {
+                    if let Some(st) = legacy {
+                        let stage = match st.as_str() {
+                            "done" => STAGE_DONE,
+                            "closed" => STAGE_CLOSED,
+                            "reverted" | "released" | "failed" => STAGE_TODO,
+                            "waiting" => STAGE_WAIT,
+                            "running" | "claimed" => STAGE_DOING,
+                            _ => "",
+                        };
+                        if !stage.is_empty() {
+                            c.stage_to = stage.to_string();
+                        }
+                    }
                     out.push(c);
                 }
             }
@@ -222,14 +257,15 @@ impl Store {
         std::fs::write(self.claims_path(), s).map_err(|e| e.to_string())
     }
 
-    pub fn update_claim(
+    // 把本地台账的阶段名同步到 Teambition 实际阶段；note 非空则一并覆盖备注。
+    pub fn set_claim_stage(
         &self,
         claim_id: &str,
-        state: &str,
+        stage: &str,
         note: &str,
     ) -> Result<(), String> {
         self.patch_claim(claim_id, |c| {
-            c.state = state.to_string();
+            c.stage_to = stage.to_string();
             if !note.is_empty() {
                 c.note = note.to_string();
             }
@@ -276,7 +312,7 @@ impl Store {
         let mut claims = self.load_claims();
         let mut n = 0;
         for c in claims.iter_mut() {
-            if c.agent == agent && c.is_running() {
+            if c.agent == agent && c.running() {
                 c.heartbeat_at = ts.clone();
                 c.updated_at = ts.clone();
                 n += 1;
@@ -286,36 +322,6 @@ impl Store {
             let _ = self.save_claims(&claims);
         }
         n
-    }
-
-    // ---- 台账独占锁 ----
-    //
-    // 多个会话并行领任务时，「读台账 → 选任务 → 写台账」必须是原子的，
-    // 否则两个进程会同时选中同一条任务。用操作系统文件锁实现，
-    // 进程崩溃时锁由 OS 自动释放，不会留僵尸锁文件。
-    pub fn lock_claims(&self, timeout_secs: u64) -> Result<ClaimLock, String> {
-        self.ensure_dirs()?;
-        let path = self.root.join("claims.lock");
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .write(true)
-            .truncate(false)
-            .open(&path)
-            .map_err(|e| format!("打开台账锁失败: {e}"))?;
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
-        loop {
-            match file.try_lock() {
-                Ok(()) => return Ok(ClaimLock { file }),
-                Err(_) => {
-                    if std::time::Instant::now() >= deadline {
-                        return Err(format!(
-                            "另一个 tb 进程正占着台账（等了 {timeout_secs} 秒），先别并发领任务"
-                        ));
-                    }
-                    std::thread::sleep(std::time::Duration::from_millis(200));
-                }
-            }
-        }
     }
 
     pub fn get_claim(&self, claim_id: &str) -> Option<Claim> {
@@ -328,14 +334,22 @@ impl Store {
     pub fn find_active_claim(&self, task_id: &str) -> Option<Claim> {
         self.load_claims()
             .into_iter()
-            .find(|c| c.task_id == task_id && c.is_active())
+            .find(|c| c.task_id == task_id && c.active())
     }
 
     // 当前所有活动 claim。sweep 和 status 用。
     pub fn active_claims(&self) -> Vec<Claim> {
         self.load_claims()
             .into_iter()
-            .filter(|c| c.is_active())
+            .filter(|c| c.active())
+            .collect()
+    }
+
+    // 能收用户回 1 的 claim：活动态 + 已解决。
+    pub fn reply_eligible_claims(&self) -> Vec<Claim> {
+        self.load_claims()
+            .into_iter()
+            .filter(|c| c.active() || c.stage_to == STAGE_DONE)
             .collect()
     }
 
@@ -377,23 +391,24 @@ impl Store {
         self.root.join("waits")
     }
 
-    // 记一次「我在等」。内容两行：pid + 时间戳（pid 只用于排查，不参与判定）。
-    pub fn wait_touch(&self, claim_id: &str) {
+    // 记一次「我在等」。文件名只用 task_id，不做旧 clm/claim_id 兼容。
+    // 内容两行：pid + 时间戳（pid 只用于排查，不参与判定）。
+    pub fn wait_touch(&self, task_id: &str) {
         let d = self.waits_dir();
         let _ = std::fs::create_dir_all(&d);
         let _ = std::fs::write(
-            d.join(format!("{claim_id}.wait")),
+            d.join(format!("{task_id}.wait")),
             format!("{}\n{}", std::process::id(), now()),
         );
     }
 
-    pub fn wait_drop(&self, claim_id: &str) {
-        let _ = std::fs::remove_file(self.waits_dir().join(format!("{claim_id}.wait")));
+    pub fn wait_drop(&self, task_id: &str) {
+        let _ = std::fs::remove_file(self.waits_dir().join(format!("{task_id}.wait")));
     }
 
     // 距上次刷新多少秒。None = 文件不存在（从没等过，或已被清理）。
-    pub fn wait_age(&self, claim_id: &str) -> Option<i64> {
-        let s = std::fs::read_to_string(self.waits_dir().join(format!("{claim_id}.wait"))).ok()?;
+    pub fn wait_age(&self, task_id: &str) -> Option<i64> {
+        let s = std::fs::read_to_string(self.waits_dir().join(format!("{task_id}.wait"))).ok()?;
         let ts = s.lines().nth(1)?.trim().to_string();
         Some(age_secs(&ts))
     }
@@ -662,5 +677,309 @@ off = [{}]
             Ok(s) => serde_json::from_str::<Vec<(String, String)>>(&s).unwrap_or_default(),
             Err(_) => Vec::new(),
         }
+    }
+
+    // ---- 按 task_id 索引的合并状态（邮件水位 + 会话绑定）----
+    //
+    // Store.root 本身就是 data/ 目录（默认 C:\Users\user\tba\data），
+    // 所以这里的落盘位置就是 data/task-state.json。
+    pub fn task_state_path(&self) -> PathBuf {
+        self.root.join("task-state.json")
+    }
+
+    pub fn load_task_states(&self) -> HashMap<String, TaskState> {
+        match std::fs::read_to_string(self.task_state_path()) {
+            Ok(s) => serde_json::from_str::<HashMap<String, TaskState>>(&s).unwrap_or_default(),
+            Err(_) => HashMap::new(),
+        }
+    }
+
+    pub fn save_task_states(&self, states: &HashMap<String, TaskState>) -> Result<(), String> {
+        self.ensure_dirs()?;
+        let s = serde_json::to_string_pretty(states).map_err(|e| e.to_string())?;
+        let path = self.task_state_path();
+        let tmp = self.root.join(".task-state.json.tmp");
+        std::fs::write(&tmp, s).map_err(|e| e.to_string())?;
+        // Windows 上目标文件被别的进程短暂打开时 rename 会失败，重试几次。
+        let mut last = String::new();
+        for _ in 0..10 {
+            match std::fs::rename(&tmp, &path) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    last = e.to_string();
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&tmp);
+        Err(format!(
+            "保存 task-state.json 失败（可能被别的程序占着）: {last}"
+        ))
+    }
+
+    pub fn task_state(&self, task_id: &str) -> Option<TaskState> {
+        self.load_task_states().remove(task_id)
+    }
+
+    pub fn update_task_state<F>(&self, task_id: &str, f: F) -> Result<(), String>
+    where
+        F: FnOnce(&mut TaskState),
+    {
+        if task_id.trim().is_empty() {
+            return Err("task_id 不能为空".to_string());
+        }
+        let mut states = self.load_task_states();
+        let state = states.entry(task_id.to_string()).or_default();
+        f(state);
+        self.save_task_states(&states)
+    }
+
+    // ---- ask_at / aN tag（按 task_id 键，与邮件水位同一份文件，原子写）----
+    // 旧台账把它们放在 Claim.ask_at / Claim.note；现在统一收进 TaskState。
+    pub fn ask_at(&self, task_id: &str) -> String {
+        self.task_state(task_id)
+            .map(|s| s.ask_at)
+            .unwrap_or_default()
+    }
+
+    pub fn set_ask_at(&self, task_id: &str, ask_at: &str) -> Result<(), String> {
+        self.update_task_state(task_id, |s| s.ask_at = ask_at.to_string())
+    }
+
+    pub fn clear_ask_at(&self, task_id: &str) -> Result<(), String> {
+        self.set_ask_at(task_id, "")
+    }
+
+    pub fn agent_tag(&self, task_id: &str) -> String {
+        self.task_state(task_id)
+            .map(|s| s.tag)
+            .unwrap_or_default()
+    }
+
+    pub fn set_agent_tag(&self, task_id: &str, tag: &str) -> Result<(), String> {
+        self.update_task_state(task_id, |s| s.tag = tag.to_string())
+    }
+
+    // 同 tag 的活动任务 id，用于子代理派活去重。
+    pub fn task_ids_by_tag(&self, tag: &str) -> Vec<String> {
+        let tag = tag.trim();
+        if tag.is_empty() {
+            return Vec::new();
+        }
+        self.load_task_states()
+            .into_iter()
+            .filter(|(_, s)| s.tag.trim() == tag)
+            .map(|(id, _)| id)
+            .collect()
+    }
+
+    // ---- aN -> task_id 本地映射（不读 claim）----
+    // 放 data/tag-map.json，与 data/briefs、data/lead-sessions 同目录。
+    pub fn tag_map_path(&self) -> PathBuf {
+        self.root.join("tag-map.json")
+    }
+
+    pub fn load_tag_map(&self) -> HashMap<String, TagBinding> {
+        match std::fs::read_to_string(self.tag_map_path()) {
+            Ok(s) => serde_json::from_str::<HashMap<String, TagBinding>>(&s).unwrap_or_default(),
+            Err(_) => HashMap::new(),
+        }
+    }
+
+    pub fn save_tag_map(&self, map: &HashMap<String, TagBinding>) -> Result<(), String> {
+        self.ensure_dirs()?;
+        let s = serde_json::to_string_pretty(map).map_err(|e| e.to_string())?;
+        let path = self.tag_map_path();
+        let tmp = self.root.join(".tag-map.json.tmp");
+        std::fs::write(&tmp, s).map_err(|e| e.to_string())?;
+        let mut last = String::new();
+        for _ in 0..10 {
+            match std::fs::rename(&tmp, &path) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    last = e.to_string();
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&tmp);
+        Err(format!("保存 tag-map.json 失败: {last}"))
+    }
+
+    // 建任务时落绑定：tag -> task_id / session_id / project_id（覆盖式，同 tag 只留一条）。
+    pub fn set_tag_binding(
+        &self,
+        tag: &str,
+        task_id: &str,
+        session_id: &str,
+        project_id: &str,
+    ) -> Result<(), String> {
+        let tag = tag.trim();
+        if tag.is_empty() || task_id.trim().is_empty() {
+            return Ok(());
+        }
+        let mut map = self.load_tag_map();
+        let old = map.get(tag).cloned().unwrap_or_default();
+        map.insert(
+            tag.to_string(),
+            TagBinding {
+                task_id: task_id.trim().to_string(),
+                session_id: if session_id.trim().is_empty() { old.session_id } else { session_id.trim().to_string() },
+                project_id: if project_id.trim().is_empty() { old.project_id } else { project_id.trim().to_string() },
+                created_at: if old.created_at.is_empty() { chrono::Local::now().to_rfc3339() } else { old.created_at },
+            },
+        );
+        self.save_tag_map(&map)
+    }
+
+    pub fn tag_binding(&self, tag: &str) -> Option<TagBinding> {
+        let tag = tag.trim();
+        if tag.is_empty() {
+            return None;
+        }
+        self.load_tag_map().remove(tag)
+    }
+
+    // 子代理第一次 ask 时才拿得到它自己的 session_id，回填到 tag 绑定。
+    pub fn fill_tag_binding_session(&self, task_id: &str, session_id: &str) {
+        let session_id = session_id.trim();
+        if task_id.trim().is_empty() || session_id.is_empty() {
+            return;
+        }
+        let mut map = self.load_tag_map();
+        let mut changed = false;
+        for b in map.values_mut() {
+            if b.task_id == task_id && b.session_id != session_id {
+                b.session_id = session_id.to_string();
+                changed = true;
+            }
+        }
+        if changed {
+            let _ = self.save_tag_map(&map);
+        }
+    }
+
+    // 换 lead session 时整表清空：旧会话留下的水位/映射一律作废。
+    pub fn clear_task_states(&self) -> Result<(), String> {
+        self.save_task_states(&HashMap::new())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tmp(name: &str) -> std::path::PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("tba-task-state-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn task_states_roundtrip_and_clear() {
+        let root = tmp("roundtrip");
+        let store = Store { root: root.clone() };
+        store
+            .update_task_state("task-a", |s| {
+                s.session = "sess-1".into();
+                s.uid = 42;
+                s.uidvalidity = 7;
+            })
+            .unwrap();
+        store.update_task_state("task-b", |s| s.uid = 9).unwrap();
+
+        assert_eq!(store.load_task_states().len(), 2);
+        let a = store.task_state("task-a").unwrap();
+        assert_eq!(a.session, "sess-1");
+        assert_eq!(a.uid, 42);
+        assert_eq!(a.uidvalidity, 7);
+        assert_eq!(store.task_state("task-b").unwrap().uid, 9);
+        assert!(store.task_state("task-missing").is_none());
+        assert!(root.join("task-state.json").is_file());
+
+        store.clear_task_states().unwrap();
+        assert!(store.load_task_states().is_empty());
+        assert!(store.task_state("task-a").is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn broken_task_state_file_is_treated_as_empty() {
+        let root = tmp("broken");
+        std::fs::write(root.join("task-state.json"), "{ not json").unwrap();
+        let store = Store { root: root.clone() };
+        assert!(store.load_task_states().is_empty());
+        assert!(store.task_state("task-a").is_none());
+
+        store.update_task_state("task-a", |s| s.uid = 5).unwrap();
+        assert_eq!(store.task_state("task-a").unwrap().uid, 5);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn task_state_defaults_for_missing_fields() {
+        let root = tmp("defaults");
+        std::fs::write(root.join("task-state.json"), r#"{"task-a":{}}"#).unwrap();
+        let store = Store { root: root.clone() };
+        let s = store.task_state("task-a").unwrap();
+        assert_eq!(s.session, "");
+        assert_eq!(s.uid, 0);
+        assert_eq!(s.uidvalidity, 0);
+        assert_eq!(s.ask_at, "");
+        assert_eq!(s.tag, "");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ask_at_and_agent_tag_roundtrip_by_task_id() {
+        let root = tmp("ask-tag");
+        let store = Store { root: root.clone() };
+        store.set_ask_at("t-1", "2026-01-01T00:00:00+08:00").unwrap();
+        store.set_agent_tag("t-1", "agent-7").unwrap();
+        store.set_agent_tag("t-2", "agent-7").unwrap();
+        store.set_agent_tag("t-3", "agent-8").unwrap();
+
+        assert_eq!(store.ask_at("t-1"), "2026-01-01T00:00:00+08:00");
+        assert_eq!(store.ask_at("t-2"), "");
+        assert_eq!(store.agent_tag("t-1"), "agent-7");
+        assert_eq!(store.ask_at("t-missing"), "");
+
+        let mut tagged = store.task_ids_by_tag("agent-7");
+        tagged.sort();
+        assert_eq!(tagged, vec!["t-1".to_string(), "t-2".to_string()]);
+
+        store.clear_ask_at("t-1").unwrap();
+        assert_eq!(store.ask_at("t-1"), "");
+        // 清 ask_at 不能把同条目的 tag 或邮件水位冲掉。
+        assert_eq!(store.agent_tag("t-1"), "agent-7");
+        store.update_task_state("t-1", |s| s.uid = 42).unwrap();
+        assert_eq!(store.task_state("t-1").unwrap().uid, 42);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn tag_binding_survives_without_claims() {
+        let root = tmp("tag-map-roundtrip");
+        let store = Store { root: root.clone() };
+        // 没有 claims.jsonl：aN 映射只靠 tag-map.json。
+        assert!(!root.join("claims.jsonl").exists());
+        store.set_tag_binding("a6", "task-a6", "", "p-1").unwrap();
+        let b = store.tag_binding("a6").unwrap();
+        assert_eq!(b.task_id, "task-a6");
+        assert_eq!(b.project_id, "p-1");
+        assert!(b.session_id.is_empty());
+        // 子代理首次 ask 回填 session；覆盖写不丢 project / session。
+        store.fill_tag_binding_session("task-a6", "session-child");
+        let b = store.tag_binding("a6").unwrap();
+        assert_eq!(b.session_id, "session-child");
+        assert_eq!(b.project_id, "p-1");
+        store.set_tag_binding("a6", "task-a6-new", "", "p-1").unwrap();
+        let b = store.tag_binding("a6").unwrap();
+        assert_eq!(b.task_id, "task-a6-new");
+        assert_eq!(b.session_id, "session-child");
+        assert!(store.tag_binding("a99").is_none());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

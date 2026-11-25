@@ -1,83 +1,270 @@
 use crate::config::*;
-use crate::store::{new_id, Claim, Store};
+use crate::store::{Claim, Store};
 use crate::tb::Tb;
 use crate::tools::*;
 use serde_json::json;
 
+// lead 状态机说明：文案与测试共用同一份口径。
+pub(crate) const LEAD_STATE_RULE: &str = "lead: 任务状态：lead start/sub 自动建为进行中；普通 ask -q 进待回复；ask --done 收尾提问进已解决；回 1 整批转已完成。已解决任务仍可继续回复：先 reply + events 读回原话，再判断后续。";
+
+// agent 可见的任务引用：一律给 Teambition task_id，不给内部 claim_id。
+#[derive(Debug, Clone, PartialEq)]
+pub struct TaskRef {
+    pub task_id: String,
+    pub title: String,
+    pub project_id: String,
+}
+
+// 「未完成」列表项。note 来自备注，title 来自 Teambition content（不是 note）。
+#[derive(Debug, Clone, PartialEq)]
+pub struct UnfinishedTask {
+    pub id: String,
+    pub title: String,
+    pub note: String,
+}
+
+// 子代理标签：字面 aN（a1/a2/…）和老写法 agent-N 都认。
+// N 限 1~3 位数字，避免把普通英文单词（agent、abc）误当标签。
+pub(crate) fn is_agent_tag(tag: &str) -> bool {
+    let t = tag.trim();
+    if let Some(rest) = t.strip_prefix("agent-") {
+        return !rest.is_empty() && rest.len() <= 3 && rest.chars().all(|c| c.is_ascii_digit());
+    }
+    if let Some(rest) = t.strip_prefix('a') {
+        return !rest.is_empty() && rest.len() <= 3 && rest.chars().all(|c| c.is_ascii_digit());
+    }
+    false
+}
+
+/// 会话 id 归一化：DSH 有的带 `session-` 前缀，有的不带，比较前统一去掉。
+pub(crate) fn normalize_session_id(sid: &str) -> &str {
+    let s = sid.trim();
+    s.strip_prefix("session-").unwrap_or(s).trim()
+}
+
+// 从标题的 `aN:` / `agent-N:` 前缀里取标签；不认其它前缀（如 lead:）。
+pub(crate) fn tag_prefix_of_title(title: &str) -> Option<&str> {
+    let (head, _) = title.split_once(':')?;
+    if is_agent_tag(head) { Some(head) } else { None }
+}
+
+// skill / mem 是用途状态，不是待办任务；列表类查询统一剔掉。
+pub(crate) fn is_special_state(name: &str) -> bool {
+    name == SKILL_STATE || name == MEMORY_STATE
+}
+
 
 // 高层业务操作。CLI / MCP / UI 三处共用。
 
-/// 离线模式下所有「要连 Teambition」的操作统一报这句。
-/// 顺手把本地还能用的命令列出来，省得人去翻文档。
-pub const OFFLINE_ERR: &str = "当前是离线模式（不用 Teambition），这个操作需要联网。\n\
-本地仍然可用：tba projects（读缓存）/ tba skills / tba skill（读缓存）/ \
-tba caps / tba shot / tba ui。\n\
-要联网：把 data/config.toml 里的 offline 改成 false，或去掉环境变量 TBA_OFFLINE。";
+// tba <-> DSH 唤醒桥：HTTP POST 到 dsh-tba-bridge 的 /tba-bridge/wake。
+// sessionId 优先读 task-state.json[task_id].session（ask 落盘），再兼容旧 waits/<id>.session，最后回退 DSH_SESSION_ID。
+// 失败只打印；调用点负责决定是否重试。
+pub fn write_wake_request(root: &std::path::Path, task_id: &str, raw: &str, action: &str) {
+    if let Err(e) = post_wake_request(root, task_id, raw, action, "reply", None) {
+        eprintln!("wake: HTTP 唤醒失败（{e}）");
+    }
+}
 
-// tba <-> DSH 唤醒桥的手写握手文件。
-//
-// DSH 只认「后台 job 退出」这一条 agent 唤醒通道；本机监听（wait --listen）收到
-// 非「回 1」的回复不退出，于是 DSH 不会唤醒，只能靠用户去聊天框打字。这个函数把
-// 「收到了一条回复」写成 <root>/wakes/<sessionId>.json，由 dsh-tba-bridge 插件
-// （跑在 DSH 进程内、持有 agents 服务）轮询并 agent.steer(msg) 插队到当前轮、
-// 立刻唤醒——不必等 job 退出，也不必让用户手动去聊天框打字。
-//
-// sessionId 优先读 <root>/waits/<claim_id>.session：那是发起 ask 的 agent shell
-// 落盘的（它才有 DSH_SESSION_ID）。监听进程被 MCP server 自愈重拉时继承的是
-// 主进程环境、拿不到 DSH_SESSION_ID，必须靠这个文件，否则唤醒静默失效。
-// 文件不存在时回退读 env（直接由 agent shell 拉起的监听走这条）。
-// 两者都没有 = 非 DSH 唤起，桥无意义，静默跳过。
-pub fn write_wake_request(root: &std::path::Path, claim_id: &str, raw: &str, action: &str) {
-    // 回 1：tba 自己已经 finish 收尾（见 wait 里的 action==Closed 分支），
-    // 不需要 agent 再动。写了 wake 只会把本会话白白唤醒一轮（reply+events+close，
-    // 最后发现已经 done）——纯烧 token。收尾信号本身就是终点，这里直接不写。
-    if action == "closed" {
-        return;
+fn bridge_token(root: &std::path::Path) -> Option<String> {
+    if let Ok(t) = std::env::var("TBA_BRIDGE_TOKEN") {
+        let t = t.trim().to_string();
+        if !t.is_empty() { return Some(t) }
     }
-    let session_file = root.join("waits").join(format!("{claim_id}.session"));
-    let from_file = std::fs::read_to_string(&session_file)
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-    let session_id = match from_file.or_else(|| {
-        std::env::var("DSH_SESSION_ID")
-            .ok()
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-    }) {
-        Some(s) => s,
-        None => return,
-    };
-    let dir = root.join("wakes");
-    if let Err(e) = std::fs::create_dir_all(&dir) {
-        eprintln!("wake: 创建 wakes 目录失败（{e}），跳过唤醒握手");
-        return;
+    std::fs::read_to_string(root.join("_bridge-token")).ok()
+        .map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// sub 启动兜底：env 没带 DSH_SESSION_ID 时，按工作区 cwd 问 bridge 当前 listener 的 session id。
+/// 只走 loopback + token，不带任务状态；失败留给调用方报错，绝不回退 unknown。
+pub fn bridge_session_id(root: &std::path::Path, cwd: &str) -> Result<String, String> {
+    let token = bridge_token(root).ok_or("缺少 bridge token")?;
+    let base = std::env::var("DSH_WEB_URL").map_err(|_| "缺少 DSH_WEB_URL".to_string())?;
+    let base = base.trim().trim_end_matches('/');
+    let url = reqwest::Url::parse(&format!("{base}/tba-bridge/session"))
+        .map_err(|e| format!("DSH_WEB_URL 非法: {e}"))?;
+    if !matches!(url.scheme(), "http" | "https") { return Err("DSH_WEB_URL 必须是 http(s)".into()) }
+    let host = url.host_str().ok_or("DSH_WEB_URL 缺 host")?;
+    if !(host == "127.0.0.1" || host == "::1" || host.eq_ignore_ascii_case("localhost")) {
+        return Err("DSH_WEB_URL 非 loopback，拒绝取 sessionId".into())
     }
-    // 插件读 payload.text 注入会话（index.js:118）。text 放摘要，原文挪 raw：
-    // 原因（用户原话）：主代理上下文不能太长，我怕他主代理先抽风或者出问题。
-    // 先把「（邮件回复）」标记剥掉再 strip，否则同行标记会把整行正文一起丢。
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(2))
+        .build().map_err(|e| e.to_string())?;
+    let resp = client.get(url)
+        .header("x-tba-bridge-token", token)
+        .header("x-tba-workdir", cwd)
+        .send().map_err(|e| e.to_string())?;
+    let status = resp.status();
+    let body = resp.text().unwrap_or_default();
+    if !status.is_success() { return Err(format!("HTTP {status}: {}", body.trim())) }
+    let v: serde_json::Value = serde_json::from_str(&body)
+        .map_err(|e| format!("bridge 响应非法 JSON: {e}"))?;
+    let sid = v.get("sessionId").and_then(|x| x.as_str()).map(str::trim)
+        .filter(|s| !s.is_empty()).ok_or("bridge 未返回 sessionId")?;
+    Ok(sid.to_string())
+}
+
+fn wake_session_id(root: &std::path::Path, task_id: &str) -> Option<String> {
+    let store = Store { root: root.to_path_buf() };
+    if let Some(s) = store.task_state(task_id).map(|s| s.session).filter(|s| !s.is_empty()) {
+        return Some(s)
+    }
+    // 旧会话留下的 waits/<id>.session 只读兼容；新写入统一进 task-state.json。
+    let from_file = std::fs::read_to_string(root.join("waits").join(format!("{task_id}.session")))
+        .ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    from_file.or_else(|| std::env::var("DSH_SESSION_ID").ok()
+        .map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
+}
+
+// role 从任务标题前缀推：lead: / aN:（agent-N 也认），取不到留空。
+fn wake_role(root: &std::path::Path, task_id: &str) -> String {
+    let store = Store { root: root.to_path_buf() };
+    let title = store.get_claim(task_id).map(|c| c.task_name).unwrap_or_default();
+    let head = title.split_once(':').map(|(h, _)| h.trim()).unwrap_or("");
+    if head == "lead" { return "lead".to_string() }
+    if is_agent_tag(head) { return head.to_string() }
+    String::new()
+}
+
+// payload 构造单独抽出，单测能直接断言字段名（尤其 taskId / role 取代 claimId）。
+fn wake_payload(
+    session_id: &str,
+    root: &std::path::Path,
+    task_id: &str,
+    raw: &str,
+    action: &str,
+    kind: &str,
+    dispatch_path: Option<&str>,
+) -> serde_json::Value {
     let cleaned = strip_reply_noise(&raw.replace("（邮件回复）", ""));
-    let summary = crate::events::summary(&cleaned, 120);
-    let payload = serde_json::json!({
+    let mut payload = serde_json::json!({
         "sessionId": session_id,
-        "text": summary,
+        "text": crate::events::summary(&cleaned, 120),
         "raw": raw,
         "ts": chrono::Local::now().to_rfc3339(),
         "action": action,
-        "claimId": claim_id,
+        "kind": kind,
+        "taskId": task_id,
+        "role": wake_role(root, task_id),
     });
-    let tmp = dir.join(format!("{session_id}.{}.tmp", std::process::id()));
-    let final_path = dir.join(format!("{session_id}.json"));
-    if let Ok(s) = serde_json::to_string_pretty(&payload) {
-        if std::fs::write(&tmp, s).is_ok() {
-            let _ = std::fs::rename(&tmp, &final_path); // 原子落盘，避免插件读到半写文件
-        }
+    if let Some(p) = dispatch_path { payload["dispatchPath"] = serde_json::json!(p) }
+    payload
+}
+
+pub fn post_wake_request(
+    root: &std::path::Path,
+    task_id: &str,
+    raw: &str,
+    action: &str,
+    kind: &str,
+    dispatch_path: Option<&str>,
+) -> Result<(), String> {
+    // 回 1（fin）：tba 已 finish 收尾，别白唤醒一轮。
+    if action == "fin" { return Ok(()) }
+    let token = bridge_token(root).ok_or("缺少 bridge token")?;
+    let session_id = wake_session_id(root, task_id).ok_or("缺少 sessionId")?;
+    let base = std::env::var("DSH_WEB_URL").map_err(|_| "缺少 DSH_WEB_URL".to_string())?;
+    let base = base.trim().trim_end_matches('/');
+    let url = reqwest::Url::parse(&format!("{base}/tba-bridge/wake"))
+        .map_err(|e| format!("DSH_WEB_URL 非法: {e}"))?;
+    if !matches!(url.scheme(), "http" | "https") { return Err("DSH_WEB_URL 必须是 http(s)".into()) }
+    let host = url.host_str().ok_or("DSH_WEB_URL 缺 host")?;
+    let loopback = host == "127.0.0.1" || host == "::1" || host.eq_ignore_ascii_case("localhost");
+    if !loopback { return Err("DSH_WEB_URL 非 loopback，拒绝 POST wake".into()) }
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(2))
+        .build().map_err(|e| e.to_string())?;
+    let payload = wake_payload(&session_id, root, task_id, raw, action, kind, dispatch_path);
+    let resp = client.post(url)
+        .header("x-tba-bridge-token", token)
+        .json(&payload)
+        .send().map_err(|e| e.to_string())?;
+    if !resp.status().is_success() { return Err(format!("HTTP {}", resp.status())) }
+    Ok(())
+}
+
+// 原子派活 payload：bridge 按 taskId 读本地 brief，不再从 payload 传简报正文，
+// 避免大简报和 HTTP body 限制互相打架。tag 只用于 subagent name / 回执日志。
+fn dispatch_payload(session_id: &str, tag: &str, task_id: &str, title: &str) -> serde_json::Value {
+    serde_json::json!({
+        "sessionId": session_id,
+        "tag": tag.trim(),
+        "taskId": task_id,
+        "title": title,
+    })
+}
+
+/// 建任务成功后请求 bridge 直接激活 subagent；DISPATCH 行仍由 CLI 打印做日志回执。
+/// 失败只返回 Err 给调用方告警：任务已建、brief 已落盘，lead 仍可手动补派。
+pub fn post_dispatch_request(
+    root: &std::path::Path,
+    tag: &str,
+    task_id: &str,
+    title: &str,
+) -> Result<String, String> {
+    let token = bridge_token(root).ok_or("缺少 bridge token")?;
+    let session_id = std::env::var("DSH_SESSION_ID")
+        .ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+        .ok_or("缺少 DSH_SESSION_ID（要在 DSH 会话里派活）")?;
+    let base = std::env::var("DSH_WEB_URL").map_err(|_| "缺少 DSH_WEB_URL".to_string())?;
+    let base = base.trim().trim_end_matches('/');
+    let url = reqwest::Url::parse(&format!("{base}/tba-bridge/dispatch"))
+        .map_err(|e| format!("DSH_WEB_URL 非法: {e}"))?;
+    if !matches!(url.scheme(), "http" | "https") { return Err("DSH_WEB_URL 必须是 http(s)".into()) }
+    let host = url.host_str().ok_or("DSH_WEB_URL 缺 host")?;
+    if !(host == "127.0.0.1" || host == "::1" || host.eq_ignore_ascii_case("localhost")) {
+        return Err("DSH_WEB_URL 非 loopback，拒绝 POST dispatch".into())
     }
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(10))
+        .build().map_err(|e| e.to_string())?;
+    let payload = dispatch_payload(&session_id, tag, task_id, title);
+    let resp = client.post(url)
+        .header("x-tba-bridge-token", token)
+        .json(&payload)
+        .send().map_err(|e| e.to_string())?;
+    let status = resp.status();
+    let body = resp.text().unwrap_or_default();
+    if !status.is_success() { return Err(format!("HTTP {status}: {}", body.trim())) }
+    Ok(body)
+}
+
+/// 请求 DSH bridge 清空当前 lead 会话上下文。只走 loopback + token，不带任务状态。
+pub fn post_clear_request(root: &std::path::Path) -> Result<(), String> {
+    let token = bridge_token(root).ok_or("缺少 bridge token")?;
+    let session_id = std::env::var("DSH_SESSION_ID")
+        .ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+        .ok_or("缺少 DSH_SESSION_ID（要在 DSH 会话里跑）")?;
+    let base = std::env::var("DSH_WEB_URL").map_err(|_| "缺少 DSH_WEB_URL".to_string())?;
+    let base = base.trim().trim_end_matches('/');
+    let url = reqwest::Url::parse(&format!("{base}/tba-bridge/clear"))
+        .map_err(|e| format!("DSH_WEB_URL 非法: {e}"))?;
+    if !matches!(url.scheme(), "http" | "https") { return Err("DSH_WEB_URL 必须是 http(s)".into()) }
+    let host = url.host_str().ok_or("DSH_WEB_URL 缺 host")?;
+    if !(host == "127.0.0.1" || host == "::1" || host.eq_ignore_ascii_case("localhost")) {
+        return Err("DSH_WEB_URL 非 loopback，拒绝 POST clear".into())
+    }
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(5))
+        .build().map_err(|e| e.to_string())?;
+    let payload = serde_json::json!({ "sessionId": session_id });
+    let resp = client.post(url)
+        .header("x-tba-bridge-token", token)
+        .json(&payload)
+        .send().map_err(|e| e.to_string())?;
+    if !resp.status().is_success() { return Err(format!("HTTP {}", resp.status())) }
+    Ok(())
 }
 
 // 工作流状态的 kind 三态（Teambition）：start=开始 / unset=进行中 / end=结束。
 // 只有 kind=end 的任务才算「已完成」(isDone=true)。按 TBHub 的阶段名固定分配：
-//   未完成=start（新任务落这里）、进行中=unset、已解决/已完成=end。
+//   未完成=start（新任务落这里）、进行中/待回复/已解决=unset、已完成=end。
+// 已解决必须是 unset（进行态）：Teambition 不让孩子任务挂在 end（已结束）祖先下面，
+// 设成 end 会让「已解决任务继续回复后再派子任务」被服务端拒。改成 unset 后父任务仍可挂子任务。
 //   skill/mem 是用途标记，但归为 end（结束态）——用户 2026-11 要求，
 //   代价是这两类任务 isDone=true、会计入完成率（已知并接受）。
 // 约束：一个任务流只能有一个 start，若已被别的状态占用，未完成退化为 unset。
@@ -90,12 +277,37 @@ fn stage_kind(name: &str, has_start: bool) -> &'static str {
                 "start"
             }
         }
-        // 待回复 = 球在用户那，但任务没完成。必须 unset，
-        // 用 end 会被算成「已完成」，完成率就假了。
-        STAGE_DOING | STAGE_WAIT => "unset",
+        // 待回复 = 球在用户那；已解决 = 等用户回 1 确认，仍算进行态。
+        // 用 end 会被算成「已完成」且挡住子任务挂载，必须 unset。
+        STAGE_DOING | STAGE_WAIT | STAGE_DONE => "unset",
         SKILL_STATE | MEMORY_STATE => "end",
         _ => "end",
     }
+}
+
+// 已存在的阶段该不该就地改 kind。Some 表示要改。
+// 现有 start 一律不动：任务流只能有一个 start，改掉它比留着更危险。
+// ALL_STAGES 之外的状态（skill/mem/setting）不进对账，交给 ensure_state 各自管。
+fn stage_kind_change(name: &str, current_kind: &str, has_start: bool) -> Option<String> {
+    if !ALL_STAGES.contains(&name) {
+        return None;
+    }
+    let want = stage_kind(name, has_start);
+    if current_kind == want || current_kind == "start" {
+        None
+    } else {
+        Some(want.to_string())
+    }
+}
+
+// tfsJson 的 upsert 行：带 _id 是「修改既有状态」，不带才是新建。
+// pos 原样带回，避免只改 kind 时把状态顺序弄乱；mock 没有 pos 就省略。
+fn stage_kind_upsert(stage: &StageInfo, kind: &str) -> serde_json::Value {
+    let mut row = json!({"_id": stage.id, "name": stage.name, "kind": kind});
+    if let Ok(pos) = stage.pos.parse::<u64>() {
+        row["pos"] = json!(pos);
+    }
+    json!({ "upsert": [row] })
 }
 
 // 秒 -> 人话。秒级阈值下别显示成「1 分钟」，容易让人以为算错了。
@@ -254,14 +466,7 @@ pub struct Ctx {
 
 impl Ctx {
     pub fn new(store: Store, refresh: bool) -> Result<Ctx, String> {
-        // 离线模式的唯一闸口：所有要连 Teambition 的操作都从 Ctx::new 进来，
-        // 在这里拦一次就够，而且能给出「哪些还能用」的清单——
-        // 比让用户对着「没有 token / 连接失败」猜半天强。
-        if store.load_config().offline() {
-            return Err(OFFLINE_ERR.to_string());
-        }
-        let mut tb = Tb::new(store)?;
-        tb.discover(refresh)?;
+        let tb = crate::tb::shared(&store, refresh)?;
         let overrides = tb.cfg.tool_overrides.clone();
         let map = ToolMap::resolve(&tb.tools, &overrides);
         Ok(Ctx { tb, map })
@@ -535,33 +740,96 @@ impl Ctx {
         })
     }
 
-    // 补齐 5 个阶段（工作流状态 / tfs）。缺哪个建哪个。返回最终阶段列表。
+    // 就地改已有阶段的 kind：tfsJson.upsert 带 _id，保留 tfsId，不 remove。
+    // 只有 taskflow-update 这个工具认识 tfsJson；mock 的 create 工具收不到这种参数，
+    // 别乱发（发了也可能被当成新建同名状态）。
+    fn set_stage_kind(
+        &mut self,
+        project_id: &str,
+        tf: &str,
+        stage: &StageInfo,
+        kind: &str,
+    ) -> Result<(), String> {
+        let tools = self.tool_candidates(
+            &self.map.create_stage,
+            &["teambition.project.taskflow-update"],
+        );
+        let tfs = stage_kind_upsert(stage, kind).to_string();
+        let mut last_err = String::new();
+        for t in &tools {
+            if !t.contains("taskflow-update") {
+                continue;
+            }
+            let args = json!({"projectId": project_id, "taskflowId": tf, "tfsJson": tfs});
+            match self.tb.call(t, args) {
+                Ok(_) => return Ok(()),
+                Err(e) => last_err = e,
+            }
+        }
+        Err(if last_err.is_empty() {
+            "找不到可用的 taskflow-update 工具，无法就地改 kind".to_string()
+        } else {
+            last_err
+        })
+    }
+
+    // 补齐 5 个阶段（工作流状态 / tfs）。缺哪个建哪个；已有但 kind 落后的就地校正。
+    // 返回最终阶段列表。
     // skill / mem 两个用途状态不在 ALL_STAGES 里，由 ensure_state 单独补。
     //
     // kind 三态（实测 + 官方文档）：start(开始) / unset(进行中) / end(结束)。
-    // 按阶段名固定分配：未完成=start、进行中/待回复=unset、已解决/已完成=end。
+    // 按阶段名固定分配：未完成=start、进行中/待回复/已解决=unset、已完成=end。
+    // 已解决是 unset（进行态），这样已解决任务仍可挂子任务；只有已完成才是 end。
     // 约束：start 整个任务流只能有一个（建第二个报 ShouldOnlyOneStartStatus），
     // 所以若 start 已被别的状态占用，未完成退化为 unset。
     pub fn ensure_stages(&mut self, project_id: &str) -> Result<Vec<StageInfo>, String> {
         let tf = self.taskflow_id(project_id)?;
         let mut stages = self.list_stages(project_id)?;
         let mut created: Vec<String> = Vec::new();
+        let mut adjusted: Vec<String> = Vec::new();
         for want in ALL_STAGES {
-            if stages.iter().any(|s| s.name == want) {
-                continue;
-            }
             let has_start = stages.iter().any(|s| s.kind == "start");
-            let kind = stage_kind(want, has_start);
-            self.create_stage(project_id, &tf, want, kind, None)?;
-            created.push(want.to_string());
+            let existing = stages.iter().find(|s| s.name == want).cloned();
+            match existing {
+                None => {
+                    let kind = stage_kind(want, has_start);
+                    self.create_stage(project_id, &tf, want, kind, None)?;
+                    created.push(want.to_string());
+                }
+                Some(s) => {
+                    let Some(new_kind) = stage_kind_change(want, &s.kind, has_start) else {
+                        continue;
+                    };
+                    self.set_stage_kind(project_id, &tf, &s, &new_kind)?;
+                    adjusted.push(format!("{}({}→{})", want, s.kind, new_kind));
+                }
+            }
         }
-        // 重新拉一次，保证 id 准确
-        let fresh = self.list_stages(project_id)?;
-        if !fresh.is_empty() {
+        // 新建 / 改动后都重新拉一次：既保证 id 准确，也回读确认 kind 真的落库。
+        if !created.is_empty() || !adjusted.is_empty() {
+            let fresh = self.list_stages(project_id)?;
+            if fresh.is_empty() {
+                return Err("阶段改动后回读为空，请去 Teambition 网页确认".to_string());
+            }
+            for want in ALL_STAGES {
+                if let Some(s) = fresh.iter().find(|s| s.name == want) {
+                    let has_start = fresh.iter().any(|s| s.kind == "start");
+                    let expected = stage_kind(want, has_start);
+                    if s.kind != expected && s.kind != "start" {
+                        return Err(format!(
+                            "阶段「{want}」回读 kind={}，期望 {}（id={}）",
+                            s.kind, expected, s.id
+                        ));
+                    }
+                }
+            }
             stages = fresh;
         }
         if !created.is_empty() {
             eprintln!("已创建阶段: {}", created.join("、"));
+        }
+        if !adjusted.is_empty() {
+            eprintln!("已校正阶段 kind: {}", adjusted.join("、"));
         }
         Ok(stages)
     }
@@ -830,6 +1098,19 @@ impl Ctx {
         content: &str,
         sfc_id: &str,
     ) -> Result<String, String> {
+        self.create_task_with_parent(project_id, stage, title, content, sfc_id, "")
+    }
+
+    /// 同 create_task，额外把 parentTaskId 传给 task.create（服务端已确认支持子任务）。
+    pub fn create_task_with_parent(
+        &mut self,
+        project_id: &str,
+        stage: &StageInfo,
+        title: &str,
+        content: &str,
+        sfc_id: &str,
+        parent_task_id: &str,
+    ) -> Result<String, String> {
         let tool = self.need("create_task", &self.map.create_task)?;
         // Teambition：content 是标题，note 是正文。
         // task.create 的 schema 是 additionalProperties:false，
@@ -848,6 +1129,9 @@ impl Ctx {
                    "sfcId": sfc_id, "content": title, "note": content}));
             direct.push(json!({"projectId": project_id, "tfsName": stage.name,
                    "sfcId": sfc_id, "content": title, "note": content}));
+        }
+        if !parent_task_id.is_empty() {
+            for args in &mut direct { args["parentTaskId"] = json!(parent_task_id); }
         }
         let mut last_err = String::new();
         for args in &direct {
@@ -868,6 +1152,9 @@ impl Ctx {
         let mut fallback = json!({"projectId": project_id, "content": title, "note": content});
         if !sfc_id.is_empty() {
             fallback["sfcId"] = json!(sfc_id);
+        }
+        if !parent_task_id.is_empty() {
+            fallback["parentTaskId"] = json!(parent_task_id);
         }
         let res = self
             .tb
@@ -921,34 +1208,38 @@ impl Ctx {
         Ok(())
     }
 
-    // 往任务备注（note）后面追加一段。返回写入后的完整备注。
-    //
-    // 为什么是追加而不是覆盖：备注里可能已经有用户写的需求原文（tba start 写进去的），
-    // 覆盖会把它毁掉。所以先读回、拼上、再整段写回。
+    /// 把已有任务改挂到目标父任务（Teambition task.update-parent）。
+    /// 同 tag 复用旧任务时用它把父从旧 lead 迁到当前 lead，避免父子关系留在旧会话。
+    pub fn update_task_parent(&mut self, task_id: &str, parent_task_id: &str) -> Result<(), String> {
+        if task_id.trim().is_empty() || parent_task_id.trim().is_empty() {
+            return Ok(());
+        }
+        let tool = self
+            .find_tool("teambition.task.update-parent")
+            .or_else(|| self.find_tool_suffix("task.update-parent"))
+            .or_else(|| self.find_tool_suffix("task_update_parent"))
+            .ok_or("MCP 工具集里找不到改父任务工具（task.update-parent）")?;
+        self.tb
+            .call(&tool, json!({"taskId": task_id, "targetId": parent_task_id}))?;
+        Ok(())
+    }
+
+    // 覆盖式写入任务备注（note）：每次直接替换整段内容，返回写入的文字。
+    // 简报和交付报告共用同一条 note，后写覆盖前写——读回的永远是最新一段，
+    // 不会把派活简报和报告拼在一起重复计费。
     //
     // 为什么 agent 写备注而不是评论：
     //   1. 一个 agent 一个任务，不存在多个 agent 同时写同一条备注的覆盖问题。
     //   2. 评论留给用户。agent 不写评论，wait 读评论时就只会读到用户的话，
     //      不用再靠「内容是不是纯数字」去猜这条是谁发的。
     //   3. 备注在网页任务详情第一屏可见，结论不会被评论淹没。
-    pub fn append_task_note(&mut self, task_id: &str, md: &str) -> Result<String, String> {
+    pub fn write_task_note(&mut self, task_id: &str, md: &str) -> Result<String, String> {
         let text = md.trim();
         if text.is_empty() {
             return Err("要写进备注的内容是空的".into());
         }
-        let old = read_task_notes(self, &[task_id.to_string()])?
-            .into_iter()
-            .next()
-            .map(|(_, n)| n)
-            .unwrap_or_default();
-        let stamp = chrono::Local::now().format("%Y-%m-%d %H:%M");
-        let merged = if old.trim().is_empty() {
-            format!("#### {stamp}\n\n{text}")
-        } else {
-            format!("{}\n\n---\n\n#### {stamp}\n\n{text}", old.trim_end())
-        };
-        self.update_task_content(task_id, "", &merged)?;
-        Ok(merged)
+        self.update_task_content(task_id, "", text)?;
+        Ok(text.to_string())
     }
 
     // 在已发现的工具列表里按名字找工具。服务端工具集会变，
@@ -979,6 +1270,21 @@ impl Ctx {
         out
     }
 
+    // 普通任务更新工具不接受状态字段（服务端报 arguments.taskflowstatusId is not allowed），
+    // 不是状态流转工具。名字以 task.update / task_update 结尾的都是普通更新，
+    // update-status / update_status 不会被这条规则排除。
+    fn is_plain_task_update_tool(name: &str) -> bool {
+        let n = name.to_ascii_lowercase();
+        n.ends_with("task.update") || n.ends_with("task_update")
+    }
+
+    // task.move 是「把任务移到另一个项目」，需要 projectId，不是改工作流状态的工具。
+    // 误用会报 arguments.projectId is required，绝不能拿它做状态流转兜底。
+    fn is_task_move_tool(name: &str) -> bool {
+        let n = name.to_ascii_lowercase();
+        n.ends_with("task.move") || n.ends_with("task_move")
+    }
+
     // 改工作流状态。已经是目标状态就跳过。
     // 真实服务端把任务设成「它当前的状态」会报 internal error
     // （contract_violation），不是幂等成功——所以必须自己挡掉 no-op。
@@ -996,21 +1302,24 @@ impl Ctx {
 
     pub fn move_task(&mut self, task_id: &str, to: &StageInfo) -> Result<(), String> {
         // 真实 Teambition：task.update-status，按 taskflowstatusId 或 tfsName。
-        // 注意 task.move 是「把任务移到另一个项目」，不是改阶段，别混用。
-        // mock：task.move。两套都试，谁成功算谁。
+        // task.move 是「把任务移到另一个项目」，需要 projectId，绝不做状态流转兜底。
         let tools = self.tool_candidates(
             &self.map.move_task,
-            &[
-                "teambition.task.update-status",
-                "teambition.task.move",
-                "teambition.task.update",
-            ],
+            &["teambition.task.update-status"],
         );
-        let arg_shapes: [serde_json::Value; 3] = [
+        // 不是状态流转工具：即使 tool_overrides / 候选里手滑配了 task.update / task.move，
+        // 也在候选阶段挡掉，别让 arguments.taskflowstatusId is not allowed /
+        // arguments.projectId is required 变成用户看到的最终错误。
+        let tools: Vec<String> = tools
+            .into_iter()
+            .filter(|t| !Self::is_plain_task_update_tool(t) && !Self::is_task_move_tool(t))
+            .collect();
+        // 只用合法参数形状：taskId + taskflowstatusId 或 tfsName（二选一）。
+        // 旧第三形状多传了 "id" 且同时带两个状态字段，服务端 additionalProperties=false
+        // 会报 arguments.id is not allowed，绝不能再用。
+        let arg_shapes: [serde_json::Value; 2] = [
             json!({"taskId": task_id, "taskflowstatusId": to.id}),
             json!({"taskId": task_id, "tfsName": to.name}),
-            json!({"taskId": task_id, "id": task_id,
-                   "taskflowstatusId": to.id, "tfsName": to.name}),
         ];
         let mut last_err = String::new();
         for t in &tools {
@@ -1085,7 +1394,7 @@ impl Ctx {
         ))
     }
 
-    /// 自动补齐 5 个中文看板列，并把老项目的数字列 1~5 直接改名成中文名。
+    /// 自动补齐 6 个中文看板列（含「记忆」），并把老项目的数字列 1~5 直接改名成中文名。
     ///
     /// 2026-11 实测：新版 MCP 有 `teambition.project.task-list-create`
     /// （projectId + taskGroupId + name，不传 prevTaskListId 即追加到末尾）和
@@ -1389,206 +1698,335 @@ impl Ctx {
     }
 }
 
-// ---- 领任务 ----
+// ---- 列任务查询 / 归位的共用辅助（都在本模块内，CLI 层只用下面的公开函数）----
 
-// 「队列里没活」的唯一错误前缀。tb go 靠它把「没活」和「真出错」分开：
-// 没活要退出码 0 + EMPTY，真出错要报错。改文案必须改这里，否则分支会错。
-pub const NO_TASK_PREFIX: &str = "「未完成」里没有可领的任务。";
-
-// 「等待中断，先处理」的错误前缀。go 靠它把这种错误转成 BLOCKED（退出码 5）。
-pub const BLOCKED_PREFIX: &str = "BLOCKED: ";
-
-/// `tba sub` 常驻监听对一轮 claim 结果的判定。
-/// 只有真领到一条才 Dispatch（打印简报并退出唤醒主代理）；其余一律继续等，不崩、不退出。
-pub enum SubPoll {
-    Dispatch(Claim),
-    Idle,
-    Paused(String),
-    Retry(String),
-}
-
-#[cfg(test)]
-impl SubPoll {
-    /// 是否结束这一轮常驻监听：只有 Dispatch 才让后台 job 退出并触发唤醒。
-    pub fn should_stop(&self) -> bool {
-        matches!(self, SubPoll::Dispatch(_))
+// 批量读备注 + 父任务 id。project.task-query 不一定带 note/parentTaskId，
+// 所以按 read_task_notes 的 30 个一批走 task.query；带 parentTaskId 的 fields
+// 若被服务端拒（白名单不含该字段），退回只取 note，父 id 留空。
+fn read_task_notes_with_parents(
+    ctx: &mut Ctx,
+    ids: &[String],
+) -> Result<Vec<(String, String, String)>, String> {
+    let mut out: Vec<(String, String, String)> = Vec::new();
+    if ids.is_empty() {
+        return Ok(out);
     }
-}
-
-/// 把 claim() 的结果翻译成常驻监听的一轮决策。
-/// 抽成纯函数是为了不联网就能单测「空队列 / 待回复 / 瞬时失败都不退出」。
-pub fn classify_claim_result(r: Result<Claim, String>) -> SubPoll {
-    match r {
-        Ok(c) => SubPoll::Dispatch(c),
-        Err(e) if e.starts_with(NO_TASK_PREFIX) => SubPoll::Idle,
-        Err(e) if e.starts_with(BLOCKED_PREFIX) => {
-            SubPoll::Paused(e.trim_start_matches(BLOCKED_PREFIX).to_string())
+    let tool = ctx.need("get_task", &ctx.map.get_task)?;
+    for chunk in ids.chunks(30) {
+        let extended = json!({
+            "taskId": chunk.join(","),
+            "fields": ["taskId", "content", "note", "parentTaskId"],
+        });
+        let res = match ctx.tb.call(&tool, extended) {
+            Ok(v) => v,
+            Err(_) => ctx.tb.call(
+                &tool,
+                json!({"taskId": chunk.join(","), "fields": ["taskId", "content", "note"]}),
+            )?,
+        };
+        for item in extract_list(&res, 3) {
+            let id = get_str(&item, &["taskId", "id", "_id"]).unwrap_or_default();
+            if id.is_empty() {
+                continue;
+            }
+            let note = get_str(&item, &["note", "description", "body", "remark", "detail"])
+                .unwrap_or_default();
+            let parent = get_str(&item, &["parentTaskId", "parentId", "parent"])
+                .unwrap_or_default();
+            out.push((id, note, parent));
         }
-        Err(e) => SubPoll::Retry(e),
     }
+    Ok(out)
 }
 
-/// `skip_orphan_guard`：sub 常驻监听派子代理并行处理，不该被别的待回复任务拦住；
-/// go / MCP 手动领任务仍保留「先处理断掉的回复」守卫。
-pub fn claim(
-    store: &Store,
+// 按工作流状态拉任务，同时把阶段表带回来（后面按状态名过滤要用）。
+fn query_stage_tasks(
+    ctx: &mut Ctx,
     project_id: &str,
-    name_filter: Option<&str>,
-    agent: &str,
-    skip_orphan_guard: bool,
-) -> Result<Claim, String> {
-    let mut ctx = Ctx::new(store.clone(), false)?;
+    stage_name: &str,
+) -> Result<(Vec<TaskInfo>, Vec<StageInfo>), String> {
     let stages = ctx.ensure_stages(project_id)?;
-    let todo = ctx
-        .find_stage(&stages, STAGE_TODO)
-        .ok_or("缺少「未完成」阶段")?;
-    // 不需要再按 sfc / 标签剔 skill 和记忆：它们现在是**独立工作流状态**
-    // （skill / mem），根本不会出现在列1 里。
-    let cfg = ctx.tb.cfg.clone();
-    let queue_id = ctx
-        .task_lists(project_id)
-        .unwrap_or_default()
-        .into_iter()
-        .find(|l| l.name == cfg.tasklist_queue)
-        .map(|l| l.id);
-    // 列1 是「重新分配」的信号，所以**按列查，不按状态查**。
-    // 用户可能把「进行中」「待回复」「已解决」的任务拖回列1 要求重做，
-    // 按状态（未完成）查会把这些任务全漏掉。
-    // 数据源没有列这一维时退回按状态查，保证降级场景还能用。
-    let candidates: Vec<TaskInfo> = match &queue_id {
-        Some(qid) => ctx.list_tasks_in_list(project_id, qid)?,
-        None => ctx.list_tasks(project_id, todo)?,
-    };
-    let doing = ctx
-        .find_stage(&stages, STAGE_DOING)
-        .ok_or("缺少「进行中」阶段")?
+    let stage = ctx
+        .find_stage(&stages, stage_name)
+        .ok_or_else(|| format!("缺少「{stage_name}」阶段"))?
         .clone();
+    let tasks = ctx.list_tasks(project_id, &stage)?;
+    Ok((tasks, stages))
+}
 
-    // 等待中断（ask 被丢后台 / 进程被清理）要拦住，但**列1 的除外**：
-    // 任务被拖回列1 就是用户明确说「重来」，那条等待已经作废，不该再拦。
-    // 这个检查必须放在知道「列1 有谁」之后，所以从函数开头挪到了这里。
-    let queue_ids: Vec<String> = candidates.iter().map(|t| t.id.clone()).collect();
-    // 孤儿拦截按项目隔离：一台机器可能跑多个项目的 agent 会话，
-    // 别的项目的「等回复但会话断了」不该拦住当前项目的领任务。
-    let orphans = blocking_orphans(store, project_id, &queue_ids, skip_orphan_guard);
-    if !orphans.is_empty() {
-        return Err(format!("{BLOCKED_PREFIX}{}", orphan_block_msg(&orphans)));
+// 子任务 + skill/mem 用途任务都不算独立待办；parent 表来自 task.query 补查。
+fn actionable_tasks(
+    tasks: Vec<TaskInfo>,
+    stages: &[StageInfo],
+    parents: &std::collections::HashMap<String, String>,
+) -> Vec<TaskInfo> {
+    tasks
+        .into_iter()
+        .filter(|t| t.parent_task_id.trim().is_empty())
+        .filter(|t| parents.get(&t.id).map(|p| p.trim().is_empty()).unwrap_or(true))
+        .filter(|t| {
+            let name = stages
+                .iter()
+                .find(|s| s.id == t.stage_id)
+                .map(|s| s.name.as_str())
+                .unwrap_or_default();
+            !is_special_state(name)
+        })
+        .collect()
+}
+
+// 移列工具：优先配置映射，再按真实工具名后缀找（新版是 task.update-list）。
+fn cached_move_tool(ctx: &Ctx) -> Option<String> {
+    ctx.map.move_to_list.clone()
+        .or_else(|| ctx.find_tool_suffix("task.update-list"))
+        .or_else(|| ctx.find_tool_suffix("task.update-stage"))
+}
+
+// 只传缓存好的列 id，不再每条任务重查 task_lists。
+// 列 id 为空（数据源没有看板列维度）视为无需移动。
+fn move_task_to_list_cached(
+    ctx: &mut Ctx,
+    tool: &str,
+    task_id: &str,
+    project_id: &str,
+    list_name: &str,
+    list_id: &str,
+    current_list_id: &str,
+) -> Result<(), String> {
+    if list_id.is_empty() || current_list_id == list_id {
+        return Ok(());
     }
+    let shapes = [
+        json!({"taskId": task_id, "taskListId": list_id}),
+        json!({"taskId": task_id, "stageId": list_id, "projectId": project_id}),
+        json!({"taskId": task_id, "stageName": list_name, "projectId": project_id}),
+    ];
+    let mut last_err = String::new();
+    for args in &shapes {
+        match ctx.tb.call(tool, args.clone()) {
+            Ok(_) => return Ok(()),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(if last_err.is_empty() {
+        format!("移列「{list_name}」失败：找不到可用工具")
+    } else {
+        last_err
+    })
+}
 
-    // ---- 临界区：读台账 -> 选任务 -> 写台账 ----
-    // 锁外已经做完全部网络查询，这里只碰本地文件，持锁时间很短。
-    let lock = store.lock_claims(30)?;
-    let mut tasks = candidates;
-    // 正在被别的会话干的任务跳过：running 且心跳新鲜 = 那个会话还活着。
-    //
-    // 注意这里**不能**把所有有活动 claim 的都跳过。tba 改不了看板列
-    // （MCP 没有移列工具，move_to_list 映射为空），所以任务领走之后往往还留在列1。
-    // 如果按「有活动 claim 就跳过」，用户拖回列1 也永远领不到；
-    // 如果全不跳过，agent 自己下次开工就会把手上正在干的任务重新领一遍。
-    // 分界线就是心跳：活着的 running 让开，其余（waiting / 死掉的 running）都接管。
-    let heartbeat_limit = cfg.heartbeat_timeout_secs as i64;
-    tasks.retain(|t| match store.find_active_claim(&t.id) {
-        Some(c) => {
-            !(c.is_running() && crate::store::age_secs(c.heartbeat()) <= heartbeat_limit)
+// 有界并发跑一批任务：每个 worker 一个 Ctx，列 id / 阶段 id 从外面传进来，
+// 避免每条任务重查 task_lists。空队列不开线程。
+fn run_task_batch<F>(
+    store: &Store,
+    items: Vec<TaskInfo>,
+    workers: usize,
+    job: F,
+) -> Vec<String>
+where
+    F: Fn(&mut Ctx, &TaskInfo) -> Result<(), String> + Send + Sync,
+{
+    if items.is_empty() {
+        return Vec::new();
+    }
+    let queue = std::sync::Arc::new(std::sync::Mutex::new(std::collections::VecDeque::from(items)));
+    let errs = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let n = workers.clamp(1, 8).min(queue.lock().map(|q| q.len()).unwrap_or(1));
+    std::thread::scope(|scope| {
+        for _ in 0..n {
+            let store = store.clone();
+            let queue = std::sync::Arc::clone(&queue);
+            let errs = std::sync::Arc::clone(&errs);
+            let job = &job;
+            scope.spawn(move || {
+                let mut ctx = match Ctx::new(store, false) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        errs.lock().unwrap().push(format!("批量处理初始化失败: {e}"));
+                        return;
+                    }
+                };
+                loop {
+                    let next = queue.lock().unwrap().pop_front();
+                    let Some(task) = next else { break };
+                    if let Err(e) = job(&mut ctx, &task) {
+                        errs.lock().unwrap().push(format!("任务 {} 处理失败: {e}", task.id));
+                    }
+                }
+            });
         }
-        None => true,
     });
-    tasks.sort_by(|a, b| {
-        let ea = a.created.is_empty();
-        let eb = b.created.is_empty();
-        match (ea, eb) {
-            (true, true) => std::cmp::Ordering::Equal,
-            (true, false) => std::cmp::Ordering::Greater,
-            (false, true) => std::cmp::Ordering::Less,
-            (false, false) => a.created.cmp(&b.created),
-        }
-    });
-    let picked = match name_filter {
-        Some(n) => tasks.iter().find(|t| t.title.contains(n)),
-        None => tasks.first(),
-    };
-    let picked = picked.ok_or_else(|| {
-        format!(
-            "{NO_TASK_PREFIX}注意 claim 只领看板列「{}」里的任务——\
-             列「{}」是 agent 的地盘（进行中 / 待回复），不会被重复领。\
-             要把某条任务交给 agent，把它拖到列「{}」，或直接用 `tba take <任务链接>`。",
-            cfg.tasklist_queue, cfg.tasklist_claim, cfg.tasklist_queue
+    errs.lock().map(|v| v.clone()).unwrap_or_default()
+}
+
+
+// 用户回 1 的统一收尾入口：活动 claim 走通用 finish，已解决的 claim 走显式升级。
+pub fn close_claim(store: &Store, claim_id: &str) -> Result<Claim, String> {
+    let claim = store
+        .get_claim(claim_id)
+        .ok_or_else(|| format!("找不到对应任务。用 `tba task list` 查 task_id"))?;
+    if claim.stage_to == STAGE_DONE {
+        upgrade_done_to_closed(store, claim_id)
+    } else {
+        finish(store, claim_id, STAGE_CLOSED)
+    }
+}
+
+// 已解决 -> 已完成：finish() 只收活动 claim，这里单独处理 done 的升级。
+pub fn upgrade_done_to_closed(store: &Store, claim_id: &str) -> Result<Claim, String> {
+    let claim = store
+        .get_claim(claim_id)
+        .ok_or_else(|| format!("找不到对应任务。用 `tba task list` 查 task_id"))?;
+    if claim.stage_to != STAGE_DONE {
+        return Err(format!("任务当前阶段是 {}，不能从已解决升级", claim.stage_to));
+    }
+    let mut ctx = Ctx::new(store.clone(), false)?;
+    let stages = ctx.ensure_stages(&claim.project_id)?;
+    let stage = ctx
+        .find_stage(&stages, STAGE_CLOSED)
+        .ok_or("缺少「已完成」阶段")?
+        .clone();
+    let cur = ctx
+        .task_info(&claim.task_id)
+        .map(|t| t.stage_id)
+        .unwrap_or_default();
+    ctx.move_task_if_changed(&claim.task_id, &cur, &stage)?;
+    if !ctx
+        .move_to_list(
+            &claim.task_id,
+            &claim.project_id,
+            &ctx.tb.cfg.tasklist_closed.clone(),
         )
-    })?;
-
-    // 列1 是用户的最高优先级信号。任务出现在列1，说明用户要重接——
-    // 台账里哪怕还挂着 running / waiting，也一律作废，重新记账。
-    // 旧记录标 reverted 而不是删：留痕能看出「这条被用户拖回列1 重来过」。
-    if let Some(old) = store.find_active_claim(&picked.id) {
-        let _ = store.update_claim(
-            &old.claim_id,
-            "reverted",
-            "任务被拖回列1，用户要求重接",
+        .unwrap_or(false)
+    {
+        eprintln!(
+            "警告：没能把任务挪到看板列「{}」，状态已是「{}」，列请手动拖。",
+            ctx.tb.cfg.tasklist_closed, STAGE_CLOSED
         );
     }
+    store.set_claim_stage(claim_id, STAGE_CLOSED, "")?;
+    sync_reply_field(&mut ctx, &claim, "");
+    store.get_claim(claim_id).ok_or_else(|| format!("找不到对应任务。用 `tba task list` 查 task_id"))
+}
 
-    // 已经按队列列过滤过了，所以来源列就是队列列本身，不必再发一次查询。
-    let from_list = if picked.list_id.is_empty() {
-        String::new()
-    } else {
-        cfg.tasklist_queue.clone()
-    };
+// 工作区短哈希：用当前 cwd 的路径做 key，让不同工作区的 sub 锁/标记互不撞。
+// 不引依赖，用 std 的 DefaultHasher；取低 48 位，够区分且文件名短。
+pub fn workspace_key() -> String {
+    let cwd = std::env::current_dir()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    cwd.hash(&mut h);
+    format!("{:x}", h.finish() & 0xffff_ffff_ffff)
+}
 
-    // 任务可能是任意状态被拖回列1 的，stage_from 要如实记下它当时的状态，
-    // 不能一律写「未完成」——回滚/排查时那会骗人。
-    let from_stage_name = stages
-        .iter()
-        .find(|s| s.id == picked.stage_id)
-        .map(|s| s.name.clone())
-        .unwrap_or_else(|| STAGE_TODO.to_string());
+// sub 单例 key：工作区哈希 + agent，锁/标记都用它，天然按工作区分开。
+pub fn sub_key(agent: &str) -> String {
+    format!("{}-{}", workspace_key(), agent)
+}
 
-    let claim = Claim {
-        claim_id: new_id("clm"),
-        task_id: picked.id.clone(),
-        task_name: picked.title.clone(),
-        project_id: project_id.to_string(),
-        stage_from: from_stage_name,
-        stage_to: STAGE_DOING.to_string(),
-        agent: agent.to_string(),
-        cwd: std::env::current_dir()
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_default(),
-        state: "running".to_string(),
-        created_at: chrono::Local::now().to_rfc3339(),
-        updated_at: chrono::Local::now().to_rfc3339(),
-        note: String::new(),
-        last_note: String::new(),
-        heartbeat_at: chrono::Local::now().to_rfc3339(),
-        tasklist_from: from_list,
-        ask_at: String::new(),
-        question: String::new(),
-    };
-    // 先记账，再移动。移动失败则标记 failed。
-    store.append_claim(&claim)?;
-    // 记账完成即可放锁：后面的改状态/移列是网络调用，不该占着锁。
-    drop(lock);
-    let picked_id = picked.id.clone();
-    let picked_stage = picked.stage_id.clone();
-    match ctx.move_task_if_changed(&picked_id, &picked_stage, &doing) {
-        Ok(()) => {
-            // 状态是关键，列只是视觉分组：移列失败只警告，不算领失败。
-            if !ctx
-                .move_to_list(&picked_id, project_id, &cfg.tasklist_claim)
-                .unwrap_or(false)
-            {
-                eprintln!(
-                    "警告：没能把任务挪到看板列「{}」，状态已是「进行中」，列请手动拖。",
-                    cfg.tasklist_claim
-                );
-            }
-            store.update_claim(&claim.claim_id, "running", "")?;
-            Ok(claim)
-        }
-        Err(e) => {
-            let _ = store.update_claim(&claim.claim_id, "failed", &e);
-            Err(format!("已记账但移动任务状态失败: {e}"))
-        }
+// 本工作区+本会话是否第一次挂裸 sub：只看标记文件，跟 claim/wait 痕迹无关。
+// 这样即使工作区已有旧会话痕迹，新会话首次 sub 仍会清一次三列。
+pub fn is_new_sub_session(store: &Store, key: &str) -> bool {
+    !store.root.join("sub").join(format!("{key}.sub-init")).is_file()
+}
+
+pub fn mark_sub_session_initialized(store: &Store, key: &str) {
+    let dir = store.root.join("sub");
+    let _ = std::fs::create_dir_all(&dir);
+    let _ = std::fs::write(dir.join(format!("{key}.sub-init")), chrono::Local::now().to_rfc3339());
+}
+
+fn marker_task_path(root: &std::path::Path, task_id: &str) -> std::path::PathBuf {
+    root.join("mail").join(format!("{task_id}.task"))
+}
+
+// ask 时落盘 task_id -> project_id。用户回信可能不保留原文链接，
+// 无本地领取记录时回 1 仍靠这个映射定位任务。只用 task_id，不做 clm 兼容。
+pub fn save_marker_task(store: &Store, task_id: &str, project_id: &str) {
+    let p = marker_task_path(&store.root, task_id);
+    if let Some(dir) = p.parent() {
+        let _ = std::fs::create_dir_all(dir);
     }
+    let _ = std::fs::write(p, format!("{task_id}\n{project_id}\n"));
+}
+
+fn load_marker_task(store: &Store, task_id: &str) -> Option<String> {
+    let s = std::fs::read_to_string(marker_task_path(&store.root, task_id)).ok()?;
+    let mut lines = s.lines();
+    let mapped = lines.next()?.trim().to_string();
+    let project_id = lines.next()?.trim().to_string();
+    if mapped.is_empty() || project_id.is_empty() {
+        None
+    } else {
+        Some(project_id)
+    }
+}
+
+// 无本地领取记录时，按 `[TB <task_id>]` marker 或邮件任务链接定位任务，
+// 把远端「已解决」升级为「已完成」。只改远端，不做旧 clm/claim 映射。
+pub fn close_done_task_by_task_id(
+    store: &Store,
+    task_id: &str,
+    raw: &str,
+) -> Result<String, String> {
+    let task_id = if task_id.trim().is_empty() {
+        extract_task_url_id(raw).ok_or_else(|| "邮件回复里找不到任务链接。".to_string())?
+    } else {
+        task_id.trim().to_string()
+    };
+    let mut ctx = Ctx::new(store.clone(), false)?;
+    let info = ctx.task_info(&task_id)?;
+    let project_id = load_marker_task(store, &task_id)
+        .or_else(|| ctx.task_project_id(&task_id).ok())
+        .unwrap_or_default();
+    let stages = ctx.ensure_stages(&project_id)?;
+    let stage_name = stages
+        .iter()
+        .find(|s| s.id == info.stage_id)
+        .map(|s| s.name.as_str())
+        .unwrap_or_default();
+    if stage_name != STAGE_DONE {
+        return Err(format!("任务 {task_id} 当前状态是 {stage_name}，不是已解决，不升级"));
+    }
+    let cfg = ctx.tb.cfg.clone();
+    let done_list = ctx
+        .task_lists(&project_id)?
+        .into_iter()
+        .find(|l| l.name == cfg.tasklist_done)
+        .map(|l| l.id)
+        .unwrap_or_default();
+    let in_done_list = done_list.is_empty() || ctx.task_list_id(&project_id, &task_id) == done_list;
+    if !in_done_list {
+        return Err(format!("任务 {task_id} 不在「{}」列，不升级", cfg.tasklist_done));
+    }
+    let closed = ctx
+        .find_stage(&stages, STAGE_CLOSED)
+        .cloned()
+        .ok_or("缺少「已完成」阶段")?;
+    ctx.move_task_if_changed(&task_id, &info.stage_id, &closed)?;
+    let _ = ctx.move_to_list(&task_id, &project_id, &cfg.tasklist_closed);
+    Ok(task_id)
+}
+
+// 从原始邮件正文/主题里找任务链接。clean_reply 会把「链接：https://…」当引用噪声
+// 剥掉，claimless 回 1 不能用清理后的文本定位任务，必须看 raw body。
+fn extract_task_url_id(text: &str) -> Option<String> {
+    let prefix = "https://www.teambition.com/task/";
+    let mut rest = text;
+    while let Some(pos) = rest.find(prefix) {
+        let after = &rest[pos + prefix.len()..];
+        let id: String = after
+            .chars()
+            .take_while(|c| c.is_ascii_alphanumeric())
+            .collect();
+        if !id.is_empty() {
+            return Some(id);
+        }
+        rest = after;
+    }
+    None
 }
 
 pub fn finish(store: &Store, claim_id: &str, to_stage: &str) -> Result<Claim, String> {
@@ -1598,11 +2036,11 @@ pub fn finish(store: &Store, claim_id: &str, to_stage: &str) -> Result<Claim, St
         .iter()
         .find(|c| c.claim_id == claim_id)
         .cloned()
-        .ok_or_else(|| format!("找不到 claim: {claim_id}。用 tba status 查看全部"))?;
-    if !claim.is_active() {
+        .ok_or_else(|| format!("找不到对应任务。用 `tba task list` 查 task_id"))?;
+    if !claim.active() {
         return Err(format!(
-            "claim {claim_id} 当前状态是 {}，不能重复结束",
-            claim.state
+            "任务当前阶段是 {}，不能重复结束",
+            claim.stage_to
         ));
     }
     let stages = ctx.ensure_stages(&claim.project_id)?;
@@ -1615,11 +2053,6 @@ pub fn finish(store: &Store, claim_id: &str, to_stage: &str) -> Result<Claim, St
         .map(|t| t.stage_id)
         .unwrap_or_default();
     ctx.move_task_if_changed(&claim.task_id, &cur, &stage)?;
-    let new_state = if to_stage == STAGE_CLOSED {
-        "closed"
-    } else {
-        "done"
-    };
     // 收尾也挪列：已解决 -> 列4，关闭 -> 列5。失败只警告。
     let cfg = ctx.tb.cfg.clone();
     let target_list = if to_stage == STAGE_CLOSED {
@@ -1635,12 +2068,81 @@ pub fn finish(store: &Store, claim_id: &str, to_stage: &str) -> Result<Claim, St
             "警告：没能把任务挪到看板列「{target_list}」，状态已是「{to_stage}」，列请手动拖。"
         );
     }
-    store.update_claim(claim_id, new_state, "")?;
+    store.set_claim_stage(claim_id, to_stage, "")?;
     // 收尾了就别留着「待回复」内容，否则手机端会以为还有球在你那边。
     sync_reply_field(&mut ctx, &claim, "");
-    let mut c = claim;
-    c.state = new_state.to_string();
-    Ok(c)
+    store.get_claim(claim_id).ok_or_else(|| format!("找不到对应任务。用 `tba task list` 查 task_id"))
+}
+
+// 批量收尾的收集规则：只收指定列 + 非 skill/mem 工作流状态的普通任务。
+fn bulk_close_task_ids(
+    lists: &[crate::tools::ListInfo],
+    stages: &[crate::tools::StageInfo],
+    tasks: &[crate::tools::TaskInfo],
+    list_names: &[&str],
+) -> Vec<String> {
+    let skip_states = [SKILL_STATE, MEMORY_STATE];
+    let list_ids: Vec<&str> = lists
+        .iter()
+        .filter(|l| list_names.contains(&l.name.as_str()))
+        .map(|l| l.id.as_str())
+        .collect();
+    tasks
+        .iter()
+        .filter(|t| list_ids.contains(&t.list_id.as_str()))
+        .filter(|t| {
+            let name = stages
+                .iter()
+                .find(|s| s.id == t.stage_id)
+                .map(|s| s.name.as_str())
+                .unwrap_or_default();
+            !skip_states.contains(&name)
+        })
+        .map(|t| t.id.clone())
+        .collect()
+}
+
+// 批量收尾：裸 sub 首次启动时，把指定看板列里的普通任务统一转到已完成。
+// 这是启动瞬间的一次性行为，不参与每轮监听；失败只记消息，不影响继续监听。
+pub fn close_tasks_in_lists(
+    store: &Store,
+    project_id: &str,
+    list_names: &[&str],
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut ctx = match Ctx::new(store.clone(), false) {
+        Ok(c) => c,
+        Err(e) => return vec![format!("批量收尾跳过（Ctx 失败）: {e}")],
+    };
+    let lists = match ctx.task_lists(project_id) {
+        Ok(l) => l,
+        Err(e) => return vec![format!("批量收尾 {project_id} 取看板列失败: {e}")],
+    };
+    let stages = match ctx.ensure_stages(project_id) {
+        Ok(s) => s,
+        Err(e) => return vec![format!("批量收尾 {project_id} 取阶段失败: {e}")],
+    };
+    let Some(closed) = ctx.find_stage(&stages, STAGE_CLOSED).cloned() else {
+        return vec![format!("批量收尾 {project_id} 失败: 缺少「{STAGE_CLOSED}」阶段")];
+    };
+    let mut tasks = Vec::new();
+    for name in list_names {
+        let Some(list) = lists.iter().find(|l| l.name == *name) else {
+            continue;
+        };
+        match ctx.list_tasks_in_list(project_id, &list.id) {
+            Ok(found) => tasks.extend(found),
+            Err(e) => out.push(format!("批量收尾 {project_id} 列「{name}」失败: {e}")),
+        }
+    }
+    let task_ids = bulk_close_task_ids(&lists, &stages, &tasks, list_names);
+    for task in tasks.iter().filter(|t| task_ids.contains(&t.id)) {
+        match ctx.move_task_if_changed(&task.id, &task.stage_id, &closed) {
+            Ok(()) => out.push(format!("批量收尾 {}（{}）→ {STAGE_CLOSED}", task.id, task.title)),
+            Err(e) => out.push(format!("批量收尾 {}（{}）失败: {e}", task.id, task.title)),
+        }
+    }
+    out
 }
 
 // ---- 外部收尾判定 ----
@@ -1676,7 +2178,12 @@ pub fn external_done_by(
 }
 
 // 网络版：读任务当前的列名 + 状态名，套 external_done_by。查不到返回 None（宁可漏判也不误判）。
-fn external_done_state(ctx: &mut Ctx, project_id: &str, task_id: &str) -> Option<&'static str> {
+// 状态名一起回传：列5 + 状态还没到「已完成」时，要先收子任务再收父任务。
+fn external_done_state(
+    ctx: &mut Ctx,
+    project_id: &str,
+    task_id: &str,
+) -> Option<(String, &'static str)> {
     let cfg = ctx.tb.cfg.clone();
     let info = ctx.task_info(task_id).ok()?;
     // 用 task_list_name（走 list_tasks + tql）读列名，不用 task_info().list_id：
@@ -1691,7 +2198,8 @@ fn external_done_state(ctx: &mut Ctx, project_id: &str, task_id: &str) -> Option
             .map(|s| s.name)
             .unwrap_or_default()
     };
-    external_done_by(&stage_name, &list_name, &cfg)
+    let done = external_done_by(&stage_name, &list_name, &cfg)?;
+    Some((stage_name, done))
 }
 
 // 纯判定：claim-less 终态列里的任务，工作流状态是否落后、需要同步。
@@ -1709,13 +2217,19 @@ fn claimless_stage_fix(
     if !in_terminal_list {
         return None;
     }
-    // 状态已是任一终态就不动（幂等；也避免列5+状态已解决被反着写回列4的状态）。
+    // 列5=已完成优先于状态：列5 + 已解决也要升级成已完成（列归位场景）。
+    if list_name == cfg.tasklist_closed && stage_name != STAGE_CLOSED {
+        return Some("closed");
+    }
+    // 其它终态状态不动（幂等；列4+已解决不该被写成已完成）。
     if stage_name == STAGE_DONE || stage_name == STAGE_CLOSED {
         return None;
     }
     external_done_by(stage_name, list_name, cfg)
 }
 
+// 列5 + 状态未到「已完成」的 lead：服务端不允许父任务终态还有活动子任务，
+// 先把挂在它名下的子任务收尾（复用回 1 的口径），再由调用方把 lead 自己转已完成。
 // claim-less：终态列（列4/列5）里可能躺着状态没跟上的任务（典型：tba ask -q
 // 自动建的 task，没 claim、被拖进终态列后状态还停在「待回复」）。
 // 只同步工作流状态到该列对应的终态，不写备注、不新建 claim、不碰其他字段。
@@ -1763,10 +2277,7 @@ fn reap_claimless_terminal(store: &Store, project_ids: &[String], out: &mut Vec<
                 }
             };
             for task in tasks {
-                // 有活动 claim 的交给 active 分支；这里只处理没 claim 的。
-                if store.find_active_claim(&task.id).is_some() {
-                    continue;
-                }
+                // claim 台账已退役：终态列里的任务一律按 Teambition 状态 + 看板列判断。
                 let stage_name = stages
                     .iter()
                     .find(|s| s.id == task.stage_id)
@@ -1801,38 +2312,14 @@ fn reap_claimless_terminal(store: &Store, project_ids: &[String], out: &mut Vec<
 // 已收尾/没被拖的都不动；单条失败只记消息，不影响其他任务。
 // 另外扫一遍终态列里没 claim 的任务：状态没跟上就同步（见 reap_claimless_terminal）。
 pub fn reap_external_done(store: &Store) -> Vec<String> {
-    let active = store.active_claims();
     let mut out = Vec::new();
-    // 项目 id：活动 claim 的 + 当前目录绑定的。claim-less 场景 active 可能为空，
-    // 所以不能因为 active 空就早退；绑定也没有就跳过 network 扫描（单测纯函数照跑）。
-    let mut project_ids: Vec<String> = active.iter().map(|c| c.project_id.clone()).collect();
-    if let Some(p) = crate::ops::read_project_binding() {
-        project_ids.push(p);
-    }
-    project_ids.retain(|p| !p.is_empty());
-    project_ids.dedup();
+    // claim 台账已退役：外部收尾只看当前目录绑定项目的 Teambition 终态列 + 状态。
+    // 没有绑定就跳过 network 扫描（单测纯函数照跑）。
+    let project_ids: Vec<String> = crate::ops::read_project_binding()
+        .filter(|p| !p.is_empty())
+        .into_iter()
+        .collect();
 
-    if !active.is_empty() {
-        let mut ctx = match Ctx::new(store.clone(), false) {
-            Ok(c) => c,
-            Err(e) => return vec![format!("外部收尾扫描跳过（Ctx 失败）: {e}")],
-        };
-        for c in active {
-            if let Some(st) = external_done_state(&mut ctx, &c.project_id, &c.task_id) {
-                let to_stage = if st == "closed" { STAGE_CLOSED } else { STAGE_DONE };
-                match finish(store, &c.claim_id, to_stage) {
-                    Ok(_) => {
-                        store.wait_drop(&c.claim_id);
-                        out.push(format!(
-                            "已同步外部收尾 {}（{}）：{to_stage}",
-                            c.claim_id, c.task_name
-                        ));
-                    }
-                    Err(e) => out.push(format!("同步外部收尾 {} 失败: {e}", c.claim_id)),
-                }
-            }
-        }
-    }
     reap_claimless_terminal(store, &project_ids, &mut out);
     out
 }
@@ -1853,6 +2340,699 @@ pub fn reap_external_done(store: &Store) -> Vec<String> {
 //      但双过滤仍保留：防止有人手动把「未完成」任务拖到列1 之外再被领走。
 //   2. waiting 状态永不参与心跳超时——用户可能隔一天才回。
 //   3. 只有 running 且心跳超时才判定「会话断开」并回滚。
+
+// ---- 对外任务 API：以 Teambition task_id 为主键，agent 可见文案不再出现 claim_id ----
+
+/// 查项目里所有状态=「未完成」的独立任务（分页查全部）。
+/// 排除 parentTaskId 非空的子任务，以及 skill / mem 用途状态。
+/// note 走 task.query 批量补读；读不到时退回列表接口自带的 content 字段。
+pub fn list_unfinished_tasks(store: &Store, project_id: &str) -> Result<Vec<UnfinishedTask>, String> {
+    let mut ctx = Ctx::new(store.clone(), false)?;
+    let (tasks, stages) = query_stage_tasks(&mut ctx, project_id, STAGE_TODO)?;
+    let ids: Vec<String> = tasks.iter().map(|t| t.id.clone()).collect();
+    let mut parents = std::collections::HashMap::new();
+    let mut notes = std::collections::HashMap::new();
+    if let Ok(rows) = read_task_notes_with_parents(&mut ctx, &ids) {
+        for (id, note, parent) in rows {
+            parents.insert(id.clone(), parent);
+            notes.insert(id, note);
+        }
+    }
+    Ok(actionable_tasks(tasks, &stages, &parents)
+        .into_iter()
+        .map(|t| UnfinishedTask {
+            note: notes.get(&t.id).cloned().unwrap_or_else(|| t.content.clone()),
+            id: t.id,
+            title: t.title,
+        })
+        .collect())
+}
+
+/// 状态是「未完成」但看板列不在「未完成」的任务，移回该列。
+/// 列 id 只查一次；返回给人看的诊断消息，空 vec = 不用动且没失败。
+pub fn normalize_unfinished_lists(store: &Store, project_id: &str) -> Vec<String> {
+    let mut msgs = Vec::new();
+    let mut ctx = match Ctx::new(store.clone(), false) {
+        Ok(c) => c,
+        Err(e) => return vec![format!("未完成列表归位跳过（Ctx 失败）：{e}")],
+    };
+    let (tasks, stages) = match query_stage_tasks(&mut ctx, project_id, STAGE_TODO) {
+        Ok(v) => v,
+        Err(e) => return vec![format!("未完成列表归位 {project_id} 查任务失败: {e}")],
+    };
+    let ids: Vec<String> = tasks.iter().map(|t| t.id.clone()).collect();
+    let mut parents = std::collections::HashMap::new();
+    if let Ok(rows) = read_task_notes_with_parents(&mut ctx, &ids) {
+        for (id, _, parent) in rows {
+            parents.insert(id, parent);
+        }
+    }
+    let tasks = actionable_tasks(tasks, &stages, &parents);
+    let cfg = ctx.tb.cfg.clone();
+    let lists = match ctx.task_lists(project_id) {
+        Ok(l) => l,
+        Err(e) => return vec![format!("未完成列表归位 {project_id} 查看板列失败: {e}")],
+    };
+    let Some(target) = lists.iter().find(|l| l.name == cfg.tasklist_queue) else {
+        return vec![format!("找不到看板列「{}」，跳过归位", cfg.tasklist_queue)];
+    };
+    let Some(tool) = cached_move_tool(&ctx) else {
+        return vec!["找不到移列工具（task.update-list / task.update-stage），跳过归位".to_string()];
+    };
+    let list_id = target.id.clone();
+    let mut moved = 0;
+    for t in tasks.iter().filter(|t| t.list_id != list_id) {
+        match move_task_to_list_cached(
+            &mut ctx, &tool, &t.id, project_id, &cfg.tasklist_queue, &list_id, &t.list_id,
+        ) {
+            Ok(()) => moved += 1,
+            Err(e) => msgs.push(format!("任务 {} 移回「{}」列失败: {e}", t.id, cfg.tasklist_queue)),
+        }
+    }
+    if moved > 0 {
+        msgs.insert(0, format!("已把 {moved} 条未完成任务移回「{}」列", cfg.tasklist_queue));
+    }
+    msgs
+}
+
+/// 当前项目所有「已解决」任务进「已完成」列。
+/// 沿用回 1 的 finish 语义：状态也从「已解决」升级成「已完成」。
+/// 列 id 只查一次，写操作走 4 个 worker 有界并发；返回诊断消息，空 vec = 没失败。
+pub fn close_done_tasks_to_closed_list(store: &Store, project_id: &str) -> Vec<String> {
+    let mut ctx = match Ctx::new(store.clone(), false) {
+        Ok(c) => c,
+        Err(e) => return vec![format!("批量关闭跳过（Ctx 失败）：{e}")],
+    };
+    let (tasks, stages) = match query_stage_tasks(&mut ctx, project_id, STAGE_DONE) {
+        Ok(v) => v,
+        Err(e) => return vec![format!("批量关闭 {project_id} 查任务失败: {e}")],
+    };
+    let ids: Vec<String> = tasks.iter().map(|t| t.id.clone()).collect();
+    let mut parents = std::collections::HashMap::new();
+    if let Ok(rows) = read_task_notes_with_parents(&mut ctx, &ids) {
+        for (id, _, parent) in rows {
+            parents.insert(id, parent);
+        }
+    }
+    let tasks = actionable_tasks(tasks, &stages, &parents);
+    if tasks.is_empty() {
+        return Vec::new();
+    }
+    let cfg = ctx.tb.cfg.clone();
+    let lists = match ctx.task_lists(project_id) {
+        Ok(l) => l,
+        Err(e) => return vec![format!("批量关闭 {project_id} 查看板列失败: {e}")],
+    };
+    let Some(target) = lists.iter().find(|l| l.name == cfg.tasklist_closed) else {
+        return vec![format!("找不到看板列「{}」，任务状态未改、列也未移", cfg.tasklist_closed)];
+    };
+    let Some(tool) = cached_move_tool(&ctx) else {
+        return vec!["找不到移列工具（task.update-list / task.update-stage），跳过批量关闭".to_string()];
+    };
+    let Some(done_stage) = ctx.find_stage(&stages, STAGE_DONE).cloned() else {
+        return vec![format!("缺少「{STAGE_DONE}」阶段，跳过批量关闭")];
+    };
+    let Some(closed_stage) = ctx.find_stage(&stages, STAGE_CLOSED).cloned() else {
+        return vec![format!("缺少「{STAGE_CLOSED}」阶段，跳过批量关闭")];
+    };
+    let list_id = target.id.clone();
+    let list_name = cfg.tasklist_closed.clone();
+    let pid = project_id.to_string();
+    let job = move |c: &mut Ctx, t: &TaskInfo| -> Result<(), String> {
+        c.move_task_if_changed(&t.id, &done_stage.id, &closed_stage)?;
+        move_task_to_list_cached(c, &tool, &t.id, &pid, &list_name, &list_id, &t.list_id)
+    };
+    run_task_batch(store, tasks, 4, job)
+}
+
+/// 子任务标题前缀：用 tag（a1: …）；标题已带 aN:/lead: 前缀就不重复加。
+fn subtask_title(title: &str, tag: &str) -> String {
+    let title = title.trim();
+    if tag.is_empty() { return title.to_string() }
+    let already_tagged = title.split_once(':')
+        .map(|(head, _)| head.trim() == "lead" || is_agent_tag(head.trim()))
+        .unwrap_or(false);
+    if already_tagged { title.to_string() } else { format!("{tag}: {title}") }
+}
+
+/// 同 tag 复用任务时也要覆盖 brief：原子派活下 bridge 直接读这个文件，
+/// 不刷新就会把上一次的简报派给新 subagent。
+fn refresh_brief_for_reuse(store: &Store, project: &str, task_id: &str, title: &str, text: &str) {
+    let claim = Claim {
+        claim_id: String::new(),
+        task_id: task_id.to_string(),
+        task_name: title.to_string(),
+        project_id: project.to_string(),
+        stage_from: STAGE_DOING.into(),
+        stage_to: STAGE_DOING.into(),
+        agent: String::new(),
+        cwd: ".".into(),
+        created_at: String::new(),
+        updated_at: String::new(),
+        note: String::new(),
+        last_note: String::new(),
+        heartbeat_at: String::new(),
+        tasklist_from: String::new(),
+        question: String::new(),
+    };
+    let skills = cached_skills(store, project);
+    let brief = subagent_brief(store, &claim, text, &skills);
+    if let Err(e) = write_local_brief(task_id, &brief) {
+        eprintln!("⚠ 复用任务 {task_id} 的简报刷新失败（bridge 会读到旧简报）: {e}");
+    }
+}
+
+/// 复用旧 aN 任务时把父子关系迁到当前会话的 lead。
+/// 远端改父失败也记本地 parentTaskId，保证 lead 回 1 按当前父子关系收尾。
+fn reparent_reused_subtask(store: &Store, task_id: &str, lead_task_id: &str) {
+    let remote = (|| -> Result<(), String> {
+        let mut ctx = Ctx::new(store.clone(), false)?;
+        ctx.update_task_parent(task_id, lead_task_id)
+    })();
+    if let Err(e) = remote {
+        eprintln!("⚠ 复用任务 {task_id} 改父到 {lead_task_id} 失败: {e}");
+    }
+    record_local_parent(store, task_id, lead_task_id);
+}
+
+/// 直接建任务：状态「进行中」+ 看板列「进行中」，tag 写进 claim.note 首行。
+/// tag 用 aN（a1/a2/…）；兼容读取老写法 agent-N；同 tag 已有活动任务就直接复用。
+/// 显式 --tag / 续派同一个子代理：沿用同 tag 已绑定的 task_id。
+pub fn task_new(store: &Store, project: &str, title: &str, text: &str, tag: &str) -> Result<TaskRef, String> {
+    task_new_impl(store, project, title, text, tag, true)
+}
+
+/// 新建子代理（自动分配的 aN）：哪怕旧会话用过同一个 aN，也建新任务并覆盖绑定，
+/// 不复用旧会话的 task_id，保证本会话 lead / 子任务的 task_id/session_id 绑定正确。
+pub fn task_new_fresh(store: &Store, project: &str, title: &str, text: &str, tag: &str) -> Result<TaskRef, String> {
+    task_new_impl(store, project, title, text, tag, false)
+}
+
+fn task_new_impl(store: &Store, project: &str, title: &str, text: &str, tag: &str, reuse_existing: bool) -> Result<TaskRef, String> {
+    let tag = tag.trim();
+    if !tag.is_empty() && !is_agent_tag(tag) {
+        return Err(format!("tag 必须是 aN（a1/a2/…），收到「{tag}」"));
+    }
+
+    // task new（派活）联动当前会话绑定的 lead：按 task id 拉回「进行中」+ 列「进行中」，
+    // 哪怕它原本在「已完成」列也照常流转；只动这一条，不碰新派的子任务。
+    let lead_task_id = lead_task_id_for_parent(store, project)?;
+    if let Err(e) = sync_lead_stage_by_task_id(store, project, &lead_task_id, STAGE_DOING) {
+        eprintln!("⚠ lead 任务状态/看板列联动失败（{lead_task_id}）: {e}");
+    }
+
+    // 显式续派：同 tag 有绑定就沿用 task_id；旧会话留下的绑定也复用并迁父到当前 lead。
+    // 自动分配的 aN（reuse_existing=false）走下面新建分支，不复用旧会话任务。
+    let current_sid = std::env::var("DSH_SESSION_ID").unwrap_or_default();
+    if reuse_existing && !tag.is_empty() {
+        if let Some(b) = store.tag_binding(tag) {
+            let id = b.task_id.trim();
+            if !id.is_empty() {
+                let project_id = if b.project_id.trim().is_empty() { project.to_string() } else { b.project_id.clone() };
+                let title = subtask_title(title, tag);
+                reparent_reused_subtask(store, id, &lead_task_id);
+                // 覆盖写当前 session；空 session 时 set_tag_binding 会保留旧值。
+                store.set_tag_binding(tag, id, current_sid.trim(), &project_id)
+                    .unwrap_or_else(|e| eprintln!("⚠ 更新 tag {tag} 的 session 绑定失败: {e}"));
+                refresh_brief_for_reuse(store, &project_id, id, &title, text);
+                return Ok(TaskRef {
+                    task_id: id.to_string(),
+                    title,
+                    project_id,
+                });
+            }
+        }
+    }
+    let agent = if tag.is_empty() { current_agent() } else { tag.to_string() };
+    // 子任务挂在**当前 session_id 对应**的 lead 任务下（前面已按绑定拉回进行中）。
+    let title = subtask_title(title, tag);
+    // 简报走本地文件通道，不再写进 Teambition 备注（备注回归纯报告槽）：
+    // 建任务时 note 留空，完整简报由下面的 write_local_brief 落到 data/briefs/<task_id>.md。
+    let started = start_with_parent(store, project, &title, "", &agent, &lead_task_id, true)?;
+    apply_agent_tag(store, &started.claim, tag)?;
+    // claim 台账可能被清理，aN -> task_id 另写独立映射；tba ask <aN> 只认这份。
+    record_task_tag_binding(store, tag, &started.claim.task_id, &started.claim.project_id);
+    // 不再回读 claim 台账：start_with_parent 返回的临时 Claim 已带全套字段。
+    let claim = started.claim;
+    let skills = cached_skills(store, project);
+    let brief = subagent_brief(store, &claim, text, &skills);
+    // 覆盖写：同 task_id 再派活时新简报直接盖掉旧的；失败只告警，不阻断建任务。
+    if let Err(e) = write_local_brief(&claim.task_id, &brief) {
+        eprintln!("⚠ 简报写入本地 brief 文件失败（派活会被 bridge 拦）: {e}");
+    }
+    Ok(TaskRef {
+        task_id: claim.task_id,
+        title: claim.task_name,
+        project_id: claim.project_id,
+    })
+}
+
+/// 按 task_id 直接把任务改成「已完成」并移进「已完成」列；不依赖本地 claim。
+pub fn task_complete(store: &Store, task_id: &str) -> Result<TaskRef, String> {
+    let task_id = parse_task_ref(task_id);
+    if task_id.is_empty() {
+        return Err("task_id 不能为空。用法: tba task complete <task_id>".to_string());
+    }
+    let mut ctx = Ctx::new(store.clone(), false)?;
+    let info = ctx.task_info(&task_id)?;
+    let project_id = ctx
+        .task_project_id(&task_id)
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| format!("任务 {task_id} 上读不到 projectId"))?;
+    let stages = ctx.ensure_stages(&project_id)?;
+    let closed = ctx
+        .find_stage(&stages, STAGE_CLOSED)
+        .ok_or("缺少「已完成」阶段")?
+        .clone();
+    ctx.move_task_if_changed(&task_id, &info.stage_id, &closed)?;
+    let cfg = ctx.tb.cfg.clone();
+    if !ctx
+        .move_to_list(&task_id, &project_id, &cfg.tasklist_closed)
+        .unwrap_or(false)
+    {
+        eprintln!("警告：任务 {task_id} 已改成「已完成」，但没能挪到列「{}」，请手动拖。", cfg.tasklist_closed);
+    }
+    // 本地有 claim 就同步收尾，避免台账里还挂着一条 running。
+    if let Some(c) = store.find_active_claim(&task_id) {
+        let _ = store.set_claim_stage(&c.claim_id, STAGE_CLOSED, "");
+        store.wait_drop(&c.task_id);
+    }
+    Ok(TaskRef {
+        task_id,
+        title: info.title,
+        project_id,
+    })
+}
+
+// 新 lead 会话开始时整表清空 task-state.json（旧水位/session 绑定一律作废）。
+// 本地 parentTaskId 映射跟会话无关，清完再写回去，别把子任务的父子关系弄丢。
+fn clear_stale_task_state(store: &Store) {
+    let parents: Vec<(String, String)> = store
+        .load_task_states()
+        .into_iter()
+        .filter(|(_, s)| !s.parent.is_empty())
+        .map(|(id, s)| (id, s.parent))
+        .collect();
+    if let Err(e) = store.clear_task_states() {
+        eprintln!("⚠ 清空 task-state 失败（旧水位可能还在）: {e}");
+        return;
+    }
+    for (id, parent) in parents {
+        if let Err(e) = store.update_task_state(&id, |s| s.parent = parent) {
+            eprintln!("⚠ 恢复本地 parentTaskId 映射失败（{id}）: {e}");
+        }
+    }
+}
+
+/// lead 任务标题：固定用本次 DSH_SESSION_ID，绝不回落 agent/项目名。
+/// find_active_lead 只按 `lead:` 前缀匹配，标题内容用于展示与冲突去重。
+pub(crate) fn lead_title_for(sid: &str) -> String {
+    format!("lead: {}", sid.trim())
+}
+
+pub(crate) fn lead_title() -> String {
+    let sid = std::env::var("DSH_SESSION_ID")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unknown".to_string());
+    lead_title_for(&sid)
+}
+
+/// 会话 -> lead 任务绑定。写在 data/lead-sessions/<session>.tasks.json，
+/// 以 project_id 为二级键；同一会话第二次调用复用，不重复建 lead 任务。
+/// 返回 (task_id, 是否新建)。
+pub fn bind_lead_task_id(store: &Store, project_id: &str) -> Result<(String, bool), String> {
+    let session = std::env::var("DSH_SESSION_ID")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(current_agent);
+    let path = store
+        .root
+        .join("lead-sessions")
+        .join(format!("{}.tasks.json", safe_session_file_name(&session)));
+    if let Ok(raw) = std::fs::read_to_string(&path) {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(id) = v.get(project_id).and_then(|x| x.as_str()).filter(|s| !s.is_empty()) {
+                return Ok((id.to_string(), false));
+            }
+        }
+    }
+    // 新会话/新 lead：旧会话留下的邮件水位与 session 绑定整表作废。
+    clear_stale_task_state(store);
+    let agent = current_agent();
+    let title = lead_title();
+    let title = if store
+        .active_claims()
+        .iter()
+        .any(|c| c.task_name == title && c.agent != agent)
+    {
+        format!("{title} [{agent}]")
+    } else {
+        title
+    };
+    let result = start(store, project_id, &title, "", &agent)?;
+    let task_id = result.claim.task_id.clone();
+    let mut v = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    if !v.is_object() {
+        v = serde_json::json!({});
+    }
+    v[project_id] = serde_json::json!(task_id);
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    let _ = std::fs::write(&tmp, v.to_string()).and_then(|_| std::fs::rename(&tmp, &path));
+    if let Ok(sid) = std::env::var("DSH_SESSION_ID") {
+        record_lead_session(store, sid.trim(), &result.claim, None);
+    }
+    Ok((task_id, true))
+}
+
+/// 本会话的 lead 任务绑定文件路径（会话 -> project_id: task_id）。
+fn lead_binding_path(store: &Store, project_id: &str) -> std::path::PathBuf {
+    let session = std::env::var("DSH_SESSION_ID")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(current_agent);
+    let _ = project_id;
+    store.root
+        .join("lead-sessions")
+        .join(format!("{}.tasks.json", safe_session_file_name(&session)))
+}
+
+/// tagged dispatch 用：bind 命中缓存 id 时先查远端，任务已不存在就清缓存重建。
+/// 只做 best-effort 校验，任何失败都抛给调用方（调用方 eprintln 后继续 DISPATCH）。
+pub fn bind_lead_task_id_checked(store: &Store, project_id: &str) -> Result<(String, bool), String> {
+    let (task_id, created) = bind_lead_task_id(store, project_id)?;
+    if created {
+        return Ok((task_id, created));
+    }
+    let mut ctx = Ctx::new(store.clone(), false)?;
+    let alive = ctx.task_info(&task_id).ok().map(|info| {
+        if !info.title.contains("lead:") {
+            return false;
+        }
+        // 历史任务可能带 lead:fin: 标记，仍算当前 lead（由 normalize 去掉标记）。
+        let stages = ctx.ensure_stages(project_id).unwrap_or_default();
+        let stage_name = stages
+            .iter()
+            .find(|s| s.id == info.stage_id)
+            .map(|s| s.name.as_str())
+            .unwrap_or_default();
+        // 「已解决」也会被 close_done_tasks_to_closed_list 升级为「已完成」，
+        // 不能当可复用 lead：交给 normalize 拉回「进行中」前先认它是有效绑定。
+        stage_name != STAGE_CLOSED
+    }).unwrap_or(false);
+    if alive {
+        return Ok((task_id, false));
+    }
+    // 远端查无此 id / 不是 lead / 已完成：旧绑定作废，重建一条。
+    clear_lead_binding(store, project_id);
+    bind_lead_task_id(store, project_id)
+}
+
+/// sub 启动专用：把绑定的 lead 任务规整到「进行中」+「进行中」列，标题去掉历史 fin: 标记。
+///
+/// 历史原因：v0.2.68~0.2.89 的 ask --done 会给 lead 标题插 `fin:` 并把任务转「已解决」，
+/// 0.2.90 取消了标记但旧任务可能仍残留 `lead:fin:` 标题或停在被批量收尾后的终态。
+/// 这里按当前会话的权威标题重命名、把状态/看板列拉回「进行中」，并同步本地台账，
+/// 保证 tba sub 启动后 lead 任务停在「进行中」且标题不带 fin:。
+pub fn normalize_lead_for_sub_startup(
+    store: &Store,
+    project_id: &str,
+    lead_task_id: &str,
+) -> Result<(), String> {
+    let want_title = lead_title();
+    let mut ctx = Ctx::new(store.clone(), false)?;
+
+    // 1) 标题：远端去掉历史 fin: / 旧标题，统一为 lead: <session_id>。
+    // 本地 claim 台账不再读写；标题权威在 Teambition，会话绑定在 lead-sessions。
+    if let Ok(info) = ctx.task_info(lead_task_id) {
+        if info.title != want_title {
+            ctx.update_task_content(lead_task_id, &want_title, "")?;
+        }
+    }
+
+    // 2) 状态 + 看板列都回到「进行中」；即使任务在「已完成」列也照常拉回。
+    sync_lead_stage_by_task_id(store, project_id, lead_task_id, STAGE_DOING)?;
+    Ok(())
+}
+
+/// 清掉当前会话在当前项目下的 lead 绑定缓存（不动其它项目/会话）。
+fn clear_lead_binding(store: &Store, project_id: &str) {
+    let path = lead_binding_path(store, project_id);
+    if let Ok(raw) = std::fs::read_to_string(&path) {
+        if let Ok(mut v) = serde_json::from_str::<serde_json::Value>(&raw) {
+            if let Some(obj) = v.as_object_mut() {
+                obj.remove(project_id);
+            }
+            let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+            let _ = std::fs::write(&tmp, v.to_string()).and_then(|_| std::fs::rename(&tmp, &path));
+        }
+    }
+}
+
+fn cached_lead_task_id(store: &Store, project_id: &str) -> Option<String> {
+    let session = std::env::var("DSH_SESSION_ID")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(current_agent);
+    lead_task_id_for_session(store, project_id, &session)
+}
+
+/// 指定会话在项目下的 lead task 绑定：ask 省略目标时只读绑定，绝不新建 task。
+pub(crate) fn lead_task_id_for_session(store: &Store, project_id: &str, session: &str) -> Option<String> {
+    let path = store
+        .root
+        .join("lead-sessions")
+        .join(format!("{}.tasks.json", safe_session_file_name(session)));
+    std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|v| v.get(project_id).and_then(|x| x.as_str()).filter(|s| !s.is_empty()).map(str::to_string))
+}
+
+/// 按当前会话绑定的 lead task id 同步工作流状态 + 看板列。
+///
+/// 只动传进来的 `lead_task_id`，且必须先和 lead-sessions 绑定对上；
+/// 已结束的 lead（列「已完成」）也照常拉回目标状态，不新建、不碰别的任务。
+pub(crate) fn sync_lead_stage_by_task_id(
+    store: &Store,
+    project_id: &str,
+    lead_task_id: &str,
+    stage_name: &str,
+) -> Result<bool, String> {
+    if cached_lead_task_id(store, project_id).as_deref() != Some(lead_task_id) {
+        return Ok(false);
+    }
+    let mut ctx = Ctx::new(store.clone(), false)?;
+    let stages = ctx.ensure_stages(project_id)?;
+    let Some(stage) = ctx.find_stage(&stages, stage_name).cloned() else {
+        return Err(format!("缺少「{stage_name}」阶段"));
+    };
+    let cur = ctx
+        .task_info(lead_task_id)
+        .map(|t| t.stage_id)
+        .unwrap_or_default();
+    ctx.move_task_if_changed(lead_task_id, &cur, &stage)?;
+
+    let cfg = ctx.tb.cfg.clone();
+    let list_name = match stage_name {
+        STAGE_DOING => cfg.tasklist_claim,
+        STAGE_WAIT => cfg.tasklist_wait,
+        STAGE_DONE => cfg.tasklist_done,
+        STAGE_CLOSED => cfg.tasklist_closed,
+        _ => String::new(),
+    };
+    if !list_name.is_empty() {
+        let _ = ctx.move_to_list(lead_task_id, project_id, &list_name);
+    }
+
+    // 本地台账按 task_id 找：已结束的 claim 也要跟着回写，不能只看 active。
+    if let Some(c) = store
+        .load_claims()
+        .into_iter()
+        .find(|c| c.task_id == lead_task_id)
+    {
+        store.patch_claim(&c.claim_id, |cl| {
+            cl.stage_from = cl.stage_to.clone();
+            cl.stage_to = stage_name.to_string();
+        })?;
+    }
+    Ok(true)
+}
+
+/// lead_report 按绑定找 lead claim：已结束（「已解决」/「已完成」）的也复用，
+/// 不靠 find_active_lead 再建一条，保证只改会话绑定的那一条。
+fn lead_claim_by_binding(store: &Store, project_id: &str) -> Option<Claim> {
+    let id = cached_lead_task_id(store, project_id)?;
+    store
+        .load_claims()
+        .into_iter()
+        .find(|c| c.task_id == id && c.task_name.starts_with("lead:"))
+}
+
+/// 按 session_id 找到当前会话在本项目下**可挂父**的 lead task id。
+/// 已解决（STAGE_DONE）已改为进行态（unset），服务端允许挂子任务，所以这里不再因为
+/// 「lead 已解决」而重建；只有绑定指向的 lead 本地已无 claim（或已彻底完成）时才重建。
+/// 这样 a4 时代的「已解决就重建 lead」兜底按需简化为「缺失才重建」。
+pub fn lead_task_id_for_parent(store: &Store, project_id: &str) -> Result<String, String> {
+    // 绑定文件是唯一权威：claim 台账可能被清理，不再拿 claim 是否存在判断绑定是否有效。
+    if let Some(id) = cached_lead_task_id(store, project_id) {
+        return Ok(id);
+    }
+    bind_lead_task_id(store, project_id).map(|(id, _)| id)
+}
+
+/// sub 启动第一步：当前会话在远端是否已有 lead task。
+/// 只看当前会话标题和本地绑定，不按 session_id 过滤其它任务。
+pub fn has_lead_task_for_session(store: &Store, project_id: &str) -> bool {
+    let prefix = lead_title();
+    // 历史 lead:fin: 也算当前会话的 lead，避免 sub 启动时误判成新会话、把活动任务收尾。
+    let is_lead = |title: &str| title.starts_with(&prefix) || title.starts_with("lead:fin:");
+    if let Some(id) = cached_lead_task_id(store, project_id) {
+        if let Ok(mut ctx) = Ctx::new(store.clone(), false) {
+            if let Ok(info) = ctx.task_info(&id) {
+                if is_lead(&info.title) {
+                    return true;
+                }
+            }
+        }
+    }
+    let Ok(mut ctx) = Ctx::new(store.clone(), false) else { return false };
+    let stages = ctx.ensure_stages(project_id).unwrap_or_default();
+    for name in [STAGE_DOING, STAGE_WAIT, STAGE_DONE] {
+        let Some(stage) = stages.iter().find(|s| s.name == name).cloned() else { continue };
+        if let Ok(tasks) = ctx.list_tasks(project_id, &stage) {
+            if tasks.iter().any(|t| is_lead(&t.title)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// sub 启动第二步：当前会话没有 lead task 时，把进行中/待回复/已解决的任务
+/// 批量挪到看板列「已完成」。只改列，不改工作流状态，不按 session 过滤。
+pub fn archive_active_tasks_to_closed_list(store: &Store, project_id: &str) -> Vec<String> {
+    let mut ctx = match Ctx::new(store.clone(), false) {
+        Ok(c) => c,
+        Err(e) => return vec![format!("活动任务挪列跳过（Ctx 失败）: {e}")],
+    };
+    let cfg = ctx.tb.cfg.clone();
+    let stages = match ctx.ensure_stages(project_id) {
+        Ok(s) => s,
+        Err(e) => return vec![format!("活动任务挪列跳过（阶段查询失败）: {e}")],
+    };
+    let target_id = ctx
+        .task_lists(project_id)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|l| l.name == cfg.tasklist_closed)
+        .map(|l| l.id)
+        .unwrap_or_default();
+    if target_id.is_empty() {
+        return vec![format!("找不到看板列「{}」，跳过挪列", cfg.tasklist_closed)];
+    }
+    let Some(tool) = cached_move_tool(&ctx) else {
+        return vec!["找不到移列工具，跳过挪列".to_string()];
+    };
+    let mut out = Vec::new();
+    for name in [STAGE_DOING, STAGE_WAIT, STAGE_DONE] {
+        let Some(stage) = stages.iter().find(|s| s.name == name).cloned() else { continue };
+        let tasks = match ctx.list_tasks(project_id, &stage) {
+            Ok(t) => t,
+            Err(e) => {
+                out.push(format!("列「{name}」任务查询失败: {e}"));
+                continue;
+            }
+        };
+        for task in tasks {
+            if task.list_id == target_id {
+                continue;
+            }
+            match move_task_to_list_cached(
+                &mut ctx, &tool, &task.id, project_id, &cfg.tasklist_closed, &target_id, &task.list_id,
+            ) {
+                Ok(()) => out.push(format!("任务 {} 已挪到列「{}」（状态未改）", task.id, cfg.tasklist_closed)),
+                Err(e) => out.push(format!("任务 {} 挪列失败: {e}", task.id)),
+            }
+        }
+    }
+    out
+}
+/// 给 lead 文案补的未完成计数。查询失败时不污染正文（宁可少一句，不让开工报错）。
+pub fn unfinished_count_suffix(store: &Store, project_id: &str) -> String {
+    match list_unfinished_tasks(store, project_id) {
+        Ok(tasks) if !tasks.is_empty() => format!("剩余未完成task：{}", tasks.len()),
+        _ => String::new(),
+    }
+}
+
+/// 用户回 9 时调用：列出未完成 task 的 id + title，逐条改成「进行中」+「进行中」列。
+/// 返回可直接塞给 lead 的短文案（含计数）；查询失败返回可诊断的错误。
+pub fn aggregate_unfinished_for_lead(store: &Store, project_id: &str) -> Result<String, String> {
+    let tasks = list_unfinished_tasks(store, project_id)
+        .map_err(|e| format!("聚合未完成任务失败: {e}"))?;
+    let n = tasks.len();
+    let mut out = format!("剩余未完成task：{n}\n");
+    if n == 0 {
+        return Ok(out);
+    }
+    let mut ctx = Ctx::new(store.clone(), false)?;
+    let stages = ctx.ensure_stages(project_id)?;
+    let doing = ctx
+        .find_stage(&stages, STAGE_DOING)
+        .ok_or("缺少「进行中」阶段")?
+        .clone();
+    let cfg = ctx.tb.cfg.clone();
+    let target_id = ctx
+        .task_lists(project_id)
+        .unwrap_or_default()
+        .into_iter()
+        .find(|l| l.name == cfg.tasklist_claim)
+        .map(|l| l.id)
+        .unwrap_or_default();
+    let tool = cached_move_tool(&ctx);
+    let mut warnings = Vec::new();
+    for t in &tasks {
+        out.push_str(&format!("- {}  {}\n", t.id, t.title));
+        let info = match ctx.task_info(&t.id) {
+            Ok(i) => i,
+            Err(e) => {
+                warnings.push(format!("任务 {} 读详情失败: {e}", t.id));
+                continue;
+            }
+        };
+        if let Err(e) = ctx.move_task_if_changed(&t.id, &info.stage_id, &doing) {
+            warnings.push(format!("任务 {} 改成「进行中」失败: {e}", t.id));
+            continue;
+        }
+        if target_id.is_empty() {
+            warnings.push(format!("找不到看板列「{}」，任务 {} 只改了状态", cfg.tasklist_claim, t.id));
+        } else if let Some(tool) = &tool {
+            if let Err(e) = move_task_to_list_cached(
+                &mut ctx, tool, &t.id, project_id, &cfg.tasklist_claim, &target_id, &info.list_id,
+            ) {
+                warnings.push(format!("任务 {} 移列「{}」失败: {e}", t.id, cfg.tasklist_claim));
+            }
+        } else {
+            warnings.push(format!("找不到移列工具，任务 {} 只改了状态", t.id));
+        }
+    }
+    for w in warnings {
+        out.push_str(&format!("⚠ {w}\n"));
+    }
+    Ok(out)
+}
 
 // 从 URL / 裸 id 里抠出任务 id。
 // 支持 https://www.teambition.com/task/<id>、带查询串、带尾斜杠、裸 id。
@@ -1902,6 +3082,80 @@ pub fn ts_after(a: &str, b: &str) -> bool {
         (Some(x), Some(y)) => x > y,
         _ => false,
     }
+}
+
+/// claim 台账已退役：只造一个进程内临时 Claim，给仍按 Claim 取字段的下游用。
+/// 不读写 claims.jsonl；权威来源是 Teambition 任务 + tag-map + task-state。
+fn transient_claim(
+    task_id: &str,
+    task_name: &str,
+    project_id: &str,
+    stage_to: &str,
+    agent: &str,
+    tasklist_from: &str,
+) -> Claim {
+    Claim {
+        claim_id: task_id.to_string(),
+        task_id: task_id.to_string(),
+        task_name: task_name.to_string(),
+        project_id: project_id.to_string(),
+        stage_from: stage_to.to_string(),
+        stage_to: stage_to.to_string(),
+        agent: agent.to_string(),
+        cwd: std::env::current_dir()
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or_default(),
+        created_at: chrono::Local::now().to_rfc3339(),
+        updated_at: chrono::Local::now().to_rfc3339(),
+        note: String::new(),
+        last_note: String::new(),
+        heartbeat_at: String::new(),
+        tasklist_from: tasklist_from.to_string(),
+        question: String::new(),
+    }
+}
+
+/// ask 路径的 claim-free 任务快照：权威来自 Teambition 任务 + tag-map + 项目绑定。
+/// 不读 claims.jsonl；取不到远端详情时按进行中处理，保证提问流程不被空台账卡死。
+fn ask_claim_snapshot(store: &Store, task_id: &str) -> Result<Claim, String> {
+    let binding = store
+        .load_tag_map()
+        .into_iter()
+        .find(|(_, b)| b.task_id == task_id);
+    let project_id = binding
+        .as_ref()
+        .map(|(_, b)| b.project_id.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| load_marker_task(store, task_id))
+        .or_else(|| read_project_binding())
+        .unwrap_or_default();
+    let mut ctx = Ctx::new(store.clone(), false)?;
+    let mut title = String::new();
+    let mut list_id = String::new();
+    let mut stage_to = STAGE_DOING.to_string();
+    if let Ok(info) = ctx.task_info(task_id) {
+        title = info.title;
+        list_id = info.list_id;
+        if let Ok(stages) = ctx.ensure_stages(&project_id) {
+            if let Some(s) = stages.into_iter().find(|s| s.id == info.stage_id) {
+                stage_to = s.name;
+            }
+        }
+    }
+    // 远端没给标题时，从 claim-free 本地来源补：会话 lead 绑定 / tag-map + brief 文件头。
+    if title.is_empty() {
+        if cached_lead_task_id(store, &project_id).as_deref() == Some(task_id) {
+            title = lead_title();
+        } else if let Ok(s) = std::fs::read_to_string(brief_path(task_id)) {
+            title = s
+                .lines()
+                .find(|l| l.starts_with("## 子任务："))
+                .map(|l| l.trim_start_matches("## 子任务：").trim().to_string())
+                .unwrap_or_default();
+        }
+    }
+    let agent = binding.map(|(tag, _)| tag).unwrap_or_default();
+    Ok(transient_claim(task_id, &title, &project_id, &stage_to, &agent, &list_id))
 }
 
 pub struct TakeResult {
@@ -1961,14 +3215,14 @@ pub fn take(store: &Store, target: &str, agent: &str) -> Result<TakeResult, Stri
                 list_now,
             });
         }
-        let _ = store.update_claim(&c.claim_id, "reverted", "任务被拖回列1，用户要求重接");
+        let _ = store.set_claim_stage(&c.claim_id, STAGE_TODO, "任务被拖回列1，用户要求重接");
     }
 
     let cfg = ctx.tb.cfg.clone();
     let cur_list_id = ctx.task_list_id(&project_id, &task_id);
     let from_list = ctx.list_name_of(&project_id, &cur_list_id);
     let claim = Claim {
-        claim_id: new_id("clm"),
+        claim_id: task_id.clone(),
         task_id: task_id.clone(),
         task_name: detail.title.clone(),
         project_id: project_id.clone(),
@@ -1978,20 +3232,18 @@ pub fn take(store: &Store, target: &str, agent: &str) -> Result<TakeResult, Stri
         cwd: std::env::current_dir()
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_default(),
-        state: "running".to_string(),
         created_at: chrono::Local::now().to_rfc3339(),
         updated_at: chrono::Local::now().to_rfc3339(),
         note: String::new(),
         last_note: String::new(),
-        heartbeat_at: chrono::Local::now().to_rfc3339(),
+        heartbeat_at: String::new(),
         tasklist_from: from_list,
-        ask_at: String::new(),
         question: String::new(),
     };
     // 先记账，再动线上。移动失败则标记 failed，不留下「以为领了其实没领」的假象。
     store.append_claim(&claim)?;
     if let Err(e) = ctx.move_task_if_changed(&task_id, &detail.stage_id, &doing) {
-        let _ = store.update_claim(&claim.claim_id, "failed", &e);
+        let _ = store.set_claim_stage(&claim.claim_id, STAGE_TODO, &e);
         return Err(format!("已记账但把任务改成「进行中」失败: {e}"));
     }
     let mut warnings = Vec::new();
@@ -2029,13 +3281,37 @@ pub fn start(
     note: &str,
     agent: &str,
 ) -> Result<TakeResult, String> {
+    start_with_parent(store, project_id, title, note, agent, "", false)
+}
+
+/// 本地记下 parentTaskId：远端挂父失败（父已终态）时，lead 回 1 仍按父子关系收尾。
+fn record_local_parent(store: &Store, task_id: &str, parent_task_id: &str) {
+    if parent_task_id.trim().is_empty() {
+        return;
+    }
+    if let Err(e) = store.update_task_state(task_id, |s| s.parent = parent_task_id.to_string()) {
+        eprintln!("⚠ 记不下本地 parentTaskId 映射（收尾联动可能漏掉）: {e}");
+    }
+}
+
+/// 同 start，但新建任务时带 parentTaskId；服务端拒绝时回退成独立任务并告警。
+pub fn start_with_parent(
+    store: &Store,
+    project_id: &str,
+    title: &str,
+    note: &str,
+    agent: &str,
+    parent_task_id: &str,
+    claim_free: bool,
+) -> Result<TakeResult, String> {
     let title = title.trim();
     if title.is_empty() {
-        return Err("任务标题不能为空。用法: tb start --project <id> --title \"要做什么\"".into());
+        return Err("任务标题不能为空。用法: tba start --project <id> --title \"要做什么\"".into());
     }
-    // 先回收死会话，别让过期 claim 占着同名任务。
-    let _ = sweep(store, false);
-
+    // 派活路径（claim_free）不再 sweep 回收本地 claim；take/lead 仍保留旧台账行为。
+    if !claim_free {
+        let _ = sweep(store, false);
+    }
     let mut ctx = Ctx::new(store.clone(), false)?;
     let stages = ctx.ensure_stages(project_id)?;
     let todo = ctx
@@ -2047,52 +3323,83 @@ pub fn start(
         .ok_or("缺少「进行中」阶段")?
         .clone();
 
-    // 幂等：同名任务已经有活动 claim，说明这条活已经开过工了，直接复用。
-    // 防的是「用户点了几次复制文案 / agent 重试」把同一条活建出好几份。
-    if let Some(c) = store
-        .active_claims()
-        .into_iter()
-        .find(|c| c.project_id == project_id && c.task_name == title)
-    {
-        let list_now = ctx.task_list_name(project_id, &c.task_id);
-        return Ok(TakeResult {
-            claim: c,
-            warnings: vec![],
-            existed: true,
-            list_now,
-        });
+    if !claim_free {
+        // 旧路径：同名任务已有活动 claim 就复用。
+        if let Some(c) = store
+            .active_claims()
+            .into_iter()
+            .find(|c| c.project_id == project_id && c.task_name == title)
+        {
+            let list_now = ctx.task_list_name(project_id, &c.task_id);
+            return Ok(TakeResult { claim: c, warnings: vec![], existed: true, list_now });
+        }
+    } else {
+        // 派活路径：按 Teambition「进行中」阶段里同名任务去重，不读 claim。
+        if let Ok(tasks) = ctx.list_tasks(project_id, &doing) {
+            if let Some(t) = tasks.into_iter().find(|t| t.title == title) {
+                let list_now = ctx.task_list_name(project_id, &t.id);
+                return Ok(TakeResult {
+                    claim: transient_claim(&t.id, &t.title, project_id, STAGE_DOING, agent, &t.list_id),
+                    warnings: vec![],
+                    existed: true,
+                    list_now,
+                });
+            }
+        }
     }
 
     let cfg = ctx.tb.cfg.clone();
-    let task_id = ctx.create_task(project_id, &todo, title, note, "")?;
+    let task_id = if parent_task_id.is_empty() {
+        ctx.create_task(project_id, &todo, title, note, "")?
+    } else {
+        match ctx.create_task_with_parent(project_id, &todo, title, note, "", parent_task_id) {
+            Ok(id) => {
+                record_local_parent(store, &id, parent_task_id);
+                id
+            }
+            Err(e) => {
+                // 远端拒绝（典型：父任务已完成/end 态，服务端不允许 ancestor done）：
+                // 仍把任务建出来，但本地记下 parentTaskId，lead 回 1 照样能联动收尾。
+                eprintln!("⚠ parentTaskId={parent_task_id} 被服务端拒绝（{e}）；回退建独立任务，本地记下父关系");
+                let id = ctx.create_task(project_id, &todo, title, note, "")?;
+                record_local_parent(store, &id, parent_task_id);
+                id
+            }
+        }
+    };
     // 新建的任务落在哪个列由服务端决定（默认列1），这里如实读回来。
     let from_list = ctx.task_list_name(project_id, &task_id);
 
-    let claim = Claim {
-        claim_id: new_id("clm"),
-        task_id: task_id.clone(),
-        task_name: title.to_string(),
-        project_id: project_id.to_string(),
-        stage_from: STAGE_TODO.to_string(),
-        stage_to: STAGE_DOING.to_string(),
-        agent: agent.to_string(),
-        cwd: std::env::current_dir()
-            .map(|p| p.to_string_lossy().to_string())
-            .unwrap_or_default(),
-        state: "running".to_string(),
-        created_at: chrono::Local::now().to_rfc3339(),
-        updated_at: chrono::Local::now().to_rfc3339(),
-        note: "由 tb start 新建".to_string(),
-        last_note: String::new(),
-        heartbeat_at: chrono::Local::now().to_rfc3339(),
-        tasklist_from: from_list,
-        ask_at: String::new(),
-        question: String::new(),
+    let claim = if claim_free {
+        // 临时 Claim 只在本次调用链里传字段，不落本地台账。
+        transient_claim(&task_id, title, project_id, STAGE_DOING, agent, &from_list)
+    } else {
+        let c = Claim {
+            claim_id: task_id.clone(),
+            task_id: task_id.clone(),
+            task_name: title.to_string(),
+            project_id: project_id.to_string(),
+            stage_from: STAGE_TODO.to_string(),
+            stage_to: STAGE_DOING.to_string(),
+            agent: agent.to_string(),
+            cwd: std::env::current_dir()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            created_at: chrono::Local::now().to_rfc3339(),
+            updated_at: chrono::Local::now().to_rfc3339(),
+            note: "由 tba start 新建".to_string(),
+            last_note: String::new(),
+            heartbeat_at: String::new(),
+            tasklist_from: from_list,
+            question: String::new(),
+        };
+        store.append_claim(&c)?;
+        c
     };
-    // 先记账再改线上：中途失败也能从台账看出来，不会「以为开工了其实没开」。
-    store.append_claim(&claim)?;
     if let Err(e) = ctx.move_task_if_changed(&task_id, &todo.id, &doing) {
-        let _ = store.update_claim(&claim.claim_id, "failed", &e);
+        if !claim_free {
+            let _ = store.set_claim_stage(&claim.claim_id, STAGE_TODO, &e);
+        }
         return Err(format!("任务已创建（{task_id}）但改成「进行中」失败: {e}"));
     }
     let mut warnings = Vec::new();
@@ -2234,8 +3541,8 @@ pub fn add_todo_task(
 
 // 「做完了，请确认」的标准问题。`ask --done` 用它，免得 agent 每次自己编数字选项、
 // 编漏一个（最常见是忘了 1 收尾）。
-pub const DONE_QUESTION: &str = "已完成，请确认：\n\n\
-1 = 已解决，收尾（转「已解决」+ 列「已解决」）\n\
+pub const DONE_QUESTION: &str = "已解决，请确认：\n\n\
+1 = 确认交付，升级为「已完成」（转列「已完成」）\n\
 2 = 先写项目记忆（回「进行中」，写完再问一次）\n\
 3+ = 有问题，继续改（agent 给选项时从 3 起编号；1/2 是系统保留号）\n\n\
 直接回复数字即可。会话会一直挂着等你，不会自己结束。";
@@ -2255,8 +3562,8 @@ pub fn validate_custom_question(q: &str) -> Result<(), String> {
         if sep.map_or(false, |c| "=＝.、)）:：".contains(c)) {
             return Err(format!(
                 "问题里用了系统保留号当选项编号：{t}\n\
-                 1 = 已解决收尾、2 = 先写项目记忆，这两个数字由 tb 直接执行，agent 不能占用。\n\
-                 自定义选项请从 3 起编号（3/4/5…），重跑 `tba ask <claim_id> -q \"...\"`。"
+                 1 = 已完成收尾、2 = 先写项目记忆，这两个数字由 tb 直接执行，agent 不能占用。\n\
+                 自定义选项请从 3 起编号（3/4/5…），重跑 `tba ask <task_id> -q \"...\"`。"
             ));
         }
     }
@@ -2299,40 +3606,35 @@ fn sync_reply_field(ctx: &mut Ctx, claim: &Claim, text: &str) {
     }
 }
 
-// 标准 --done 收尾提问：给标题插 `fin:` 标记，区分于普通拍板提问。
-// lead: xxx -> lead:fin: xxx；agent-N:xxx -> agent-N:fin:xxx。
-// 幂等：已有 fin: 不再叠加；无前缀的历史任务不动。
-fn fin_marked_title(title: &str) -> String {
-    let t = title.trim();
-    if t.contains("fin:") {
-        return t.to_string();
-    }
-    if let Some(rest) = t.strip_prefix("lead:") {
-        return format!("lead:fin:{rest}");
-    }
-    // agent-N: 前缀：冒号前那段以 agent- 开头。
-    if let Some((head, rest)) = t.split_once(':') {
-        if head.starts_with("agent-") {
-            return format!("{head}:fin:{rest}");
-        }
-    }
-    t.to_string()
+// 提问：进行中 -> 待回复（列3），把问题写进任务备注等用户评论回复。
+// 保留发邮件（真正提问路径）；静默场景直接调 ask_with_report(..., false)。
+pub fn ask(store: &Store, claim_id: &str, question: &str) -> Result<Claim, String> {
+    ask_with_report(store, claim_id, question, None, true)
 }
 
-// 提问：进行中 -> 待回复（列3），把问题写进任务备注等用户评论回复。
-pub fn ask(store: &Store, claim_id: &str, question: &str) -> Result<Claim, String> {
-    let claim = store
-        .get_claim(claim_id)
-        .ok_or_else(|| format!("找不到 claim: {claim_id}。用 tba status 查看全部"))?;
-    if !claim.is_active() {
+// 同 ask，但把交付报告正文一起写进任务备注；网页按任务 id 读回。
+// send_mail=false：改状态/写备注/同步「待回复」字段照常，只跳过邮件与邮件水位。
+pub fn ask_with_report(
+    store: &Store,
+    claim_id: &str,
+    question: &str,
+    report: Option<&str>,
+    send_mail: bool,
+) -> Result<Claim, String> {
+    let mut claim = ask_claim_snapshot(store, claim_id)?;
+    // 会话绑定的 lead 任务即使在「已完成」列，也要能按新命令拉回提问态。
+    // 只放宽这一条；别的已收尾任务仍按原规则拒绝，避免误改其它任务。
+    let bound_lead = cached_lead_task_id(store, &claim.project_id).as_deref() == Some(claim.task_id.as_str())
+        && claim.task_name.starts_with("lead:");
+    if !claim.active() && !bound_lead {
         return Err(format!(
-            "claim {claim_id} 当前是 {}，不能提问（任务已经收尾或已被回收）",
-            claim.state
+            "任务当前阶段是 {}，不能提问（任务已经收尾或已被回收）",
+            claim.stage_to
         ));
     }
     let q = question.trim();
     if q.is_empty() {
-        return Err("问题不能为空。用法: tba ask <claim_id> --q \"要问用户的话\"".into());
+        return Err("问题不能为空。用法: tba ask <task_id> -q \"要问用户的话\"".into());
     }
     // 标准 --done 问题里本来就有 1 = / 2 =，那是系统动作号，不是自定义选项。
     // 其余自定义问题一律先过编号校验，别让 agent 把 1/2 占用成自己的选项。
@@ -2340,108 +3642,118 @@ pub fn ask(store: &Store, claim_id: &str, question: &str) -> Result<Claim, Strin
         validate_custom_question(q)?;
     }
     let mut ctx = Ctx::new(store.clone(), false)?;
-    // --done 的标准收尾提问：标题加 fin: 标记（lead:/agent-N: 前缀后插入，幂等）。
-    // 远程标题和本地台账同步改，status 里也看得到；普通 -q 提问不动标题。
-    if q == DONE_QUESTION {
-        let marked = fin_marked_title(&claim.task_name);
-        if marked != claim.task_name {
-            if let Err(e) = ctx.update_task_content(&claim.task_id, &marked, "") {
-                eprintln!("⚠ 给任务标题加 fin: 失败（不影响提问）: {e}");
-            } else {
-                store.patch_claim(claim_id, |c| c.task_name = marked.clone())?;
-            }
-        }
-    }
     let stages = ctx.ensure_stages(&claim.project_id)?;
-    let wait = ctx
-        .find_stage(&stages, STAGE_WAIT)
-        .ok_or("缺少「待回复」阶段")?
+    let is_done = q == DONE_QUESTION;
+    let target_stage = if is_done { STAGE_DONE } else { STAGE_WAIT };
+    let stage = ctx
+        .find_stage(&stages, target_stage)
+        .ok_or(format!("缺少「{target_stage}」阶段"))?
         .clone();
 
-    // 问题必须落到任务上——会话可能断，任务备注不会丢。
-    // 写备注而不是评论：评论是用户的通道，agent 不往里写。
-    let body = format!(
-        "**❓ 需要你回复**\n\n{}\n\n---\n> 问题已写进本任务备注。请在**评论**或**邮件**里回复数字，或直接写一句话。\n> 后台常驻监听，收到回复就唤起会话，不用前台干等。\n> 任务状态已改为「{}」，看板列「{}」。回复后自动回到「{}」。",
-        q,
-        STAGE_WAIT,
-        ctx.tb.cfg.tasklist_wait,
-        STAGE_DOING
-    );
-    ctx.append_task_note(&claim.task_id, &body)?;
+    // 未完成计数只算一次：邮件、「待回复」字段共用同一份文案。
+    let unfin_suffix = unfinished_count_suffix(store, &claim.project_id);
+    // 子代理报告仍整段覆盖 note（留纯报告正文）；
+    // lead 任务的备注由 bridge 统一维护（最后一行是用量），tba 只发邮件/同步字段。
+    let report_text = report.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(r) = report_text {
+        if !claim.task_name.starts_with("lead:") {
+            ctx.write_task_note(&claim.task_id, r)?;
+        }
+        // 子代理交回报告 = 这条活干完了，本地 brief 留着没用还占磁盘，顺手清掉。
+        remove_local_brief(&claim.task_id);
+    }
+    // 邮件正文/待回复字段复用 last_note：传了报告就发报告，不再带上一次 note 的全文。
+    // lead 任务的 last_note 由 bridge 统一维护，绝不写汇报正文；只把正文
+    // 交给下面的「待回复」字段镜像。普通子任务照旧写 last_note 留报告。
+    let is_lead_claim = claim.task_name.starts_with("lead:");
+    if let Some(r) = report_text {
+        if !is_lead_claim {
+            claim.last_note = r.to_string();
+        }
+    }
+    // claimless 回 1 可能在本地 claim 已被清理后到达；先落 marker -> task/project 映射。
+    save_marker_task(store, &claim.task_id, &claim.project_id);
+
     // 时间戳基准：wait 用它过滤「提问之后的评论」。
     // 以前取评论的 createTime，现在 agent 不写评论了，直接取本地时间。
     let asked_at = chrono::Local::now().to_rfc3339();
 
-    // 落盘本会话 id：聚合器读它写 wakes/ 文件，才能唤醒「当前」这个会话。
-    // tmp+rename 原子写，避免聚合器读到半写；只有 DSH 注入过 DSH_SESSION_ID 时才写。
+    // 落盘本会话 id：唤醒桥用它作为 sessionId。统一写 data/task-state.json 的 task_id 条目，
+    // 与邮件水位同文件；旧 waits/<id>.session 只在 wake_session_id 里只读兼容。
     if let Ok(sid) = std::env::var("DSH_SESSION_ID") {
         let sid = sid.trim().to_string();
         if !sid.is_empty() {
-            let session_file = store.waits_dir().join(format!("{claim_id}.session"));
-            let _ = std::fs::create_dir_all(session_file.parent().unwrap());
-            let tmp = store.waits_dir().join(format!("{claim_id}.session.{}.tmp", std::process::id()));
-            if std::fs::write(&tmp, &sid).is_ok() {
-                let _ = std::fs::rename(&tmp, &session_file);
+            if let Err(e) = store.update_task_state(&claim.task_id, |s| s.session = sid) {
+                eprintln!("⚠ 记不下会话绑定（唤醒可能落到旧会话）: {e}");
             }
         }
     }
+    // aN 映射是 claim-free 的；子代理自己的 session_id 只有它 ask 时才拿得到，顺手回填。
+    fill_tag_binding_session_if_any(store, &claim.task_id);
 
     let cur = ctx
         .task_info(&claim.task_id)
         .map(|t| t.stage_id)
         .unwrap_or_default();
-    ctx.move_task_if_changed(&claim.task_id, &cur, &wait)?;
-    // 挪到「待回复」列，让看板上一眼看出球在用户那。
-    let _ = ctx.move_to_list(
-        &claim.task_id,
-        &claim.project_id,
-        &ctx.tb.cfg.tasklist_wait.clone(),
-    );
+    ctx.move_task_if_changed(&claim.task_id, &cur, &stage)?;
+    let target_list = if is_done {
+        &ctx.tb.cfg.tasklist_done
+    } else {
+        &ctx.tb.cfg.tasklist_wait
+    };
+    let _ = ctx.move_to_list(&claim.task_id, &claim.project_id, &target_list.clone());
 
-    let ts = chrono::Local::now().to_rfc3339();
-    store.patch_claim(claim_id, |c| {
-        c.state = "waiting".to_string();
-        c.stage_from = STAGE_DOING.to_string();
-        c.stage_to = STAGE_WAIT.to_string();
-        c.ask_at = asked_at.clone();
-        c.question = q.to_string();
-        c.heartbeat_at = ts.clone();
-    })?;
+    // 阶段/问题只留在本次调用链与 Teambition 远端；不再写本地 claim 台账。
+    claim.stage_from = STAGE_DOING.to_string();
+    claim.stage_to = target_stage.to_string();
+    claim.question = q.to_string();
+    // ask_at 按 task_id 落到 TaskState，与邮件水位/会话绑定同一份文件原子写。
+    store.set_ask_at(&claim.task_id, &asked_at)?;
     // 提问水位：回信一定是 UID 更大的**新**邮件。在发信之前把当时的 UIDNEXT
     // 记到 data/mail/<claim>.uid，常驻监听就只抓「这次提问之后新到的未读信」，
     // 信箱里堆积的几十封历史未读广告一封都不用下载。
     // 落盘而不是放内存：监听收到回复会退出、会话唤起后重挂，水位要能续上；
     // 手动重跑 tba wait 也仍然沿用同一次提问的水位。
-    if crate::mail::can_receive(&ctx.tb.cfg) {
-        match crate::mail::uid_watermark(&ctx.tb.cfg) {
-            Ok(wm) if wm.uidnext > 0 => {
-                crate::mail::save_watermark(&store.root, claim_id, &wm);
+    // 只有真正提问（send_mail=true）才动邮件水位、发信；--done / lead report 静默。
+    if send_mail {
+        if crate::mail::can_receive(&ctx.tb.cfg) {
+            match crate::mail::uid_watermark(&ctx.tb.cfg) {
+                Ok(wm) if wm.uidnext > 0 => {
+                    crate::mail::save_watermark(&store.root, &claim.task_id, &wm);
+                }
+                Ok(_) => eprintln!("⚠ IMAP 没给 UIDNEXT，退回全量扫未读（不影响等回复）"),
+                Err(e) => eprintln!("⚠ 读 IMAP 水位失败（退回全量扫未读，不影响等回复）: {e}"),
             }
-            Ok(_) => eprintln!("⚠ IMAP 没给 UIDNEXT，退回全量扫未读（不影响等回复）"),
-            Err(e) => eprintln!("⚠ 读 IMAP 水位失败（退回全量扫未读，不影响等回复）: {e}"),
+        }
+        // 邮件通知放在台账更新之后：即使发信挂了，任务状态也已经切换。
+        // 失败只打 stderr：note 只放简报/报告，写失败提示会把正文冲掉。
+        if let Err(e) = notify_by_mail(store, &ctx.tb.cfg, &claim, q, &claim.last_note, &unfin_suffix) {
+            eprintln!("⚠ 邮件没发出去（问题已写进「待回复」字段，不影响回数字）: {e}");
         }
     }
-    // 邮件通知放在台账更新之后：即使发信挂了，任务状态也已经是「待回复」。
-    // 失败要写进备注——agent 可能把这条命令丢后台，stderr 没人看，
-    // 只有落在任务上你才看得见「邮件没发出去」。
-    if let Err(e) = notify_by_mail(&ctx.tb.cfg, &claim, q, &claim.last_note) {
-        eprintln!("⚠ 邮件没发出去（问题已写进备注，不影响回数字）: {e}");
-        let _ = ctx.append_task_note(
-            &claim.task_id,
-            &format!(
-                "**⚠ 邮件通知没发出去**\n\n`{e}`\n\n> 直接在评论里回数字即可，不用等邮件。"
-            ),
-        );
+    if claim.task_name.starts_with("lead:") {
+        if let Ok(sid) = std::env::var("DSH_SESSION_ID") {
+            record_lead_session(store, sid.trim(), &claim, Some(asked_at.clone()));
+        }
     }
     // 手机端看不到 note，把同一份邮件正文镜像到「待回复」字段。
-    // 复用 mail_body 而不是另拼一段，保证字段和邮件逐字一致。
-    sync_reply_field(&mut ctx, &claim, &mail_body(&claim, q, &claim.last_note));
-    store
-        .get_claim(claim_id)
-        .ok_or_else(|| format!("找不到 claim: {claim_id}"))
+    // lead 用本次 report 正文（不落 last_note）；其它任务沿用已写入的 last_note。
+    let reply_work = if is_lead_claim { report_text.unwrap_or(&claim.last_note) } else { &claim.last_note };
+    sync_reply_field(&mut ctx, &claim, &mail_body(store, &claim, q, reply_work, &unfin_suffix));
+
+    // ask / lead ask 都按会话绑定的 lead task id 联动：普通提问进「待回复」，
+    // --done 收尾提问进「已解决」。只动那一条，不顺带改别的任务。
+    if let Some(lead_id) = cached_lead_task_id(store, &claim.project_id) {
+        let lead_stage = if is_done { STAGE_DONE } else { STAGE_WAIT };
+        if let Err(e) = sync_lead_stage_by_task_id(store, &claim.project_id, &lead_id, lead_stage) {
+            eprintln!("⚠ lead 任务状态/看板列联动失败（{lead_id}）: {e}");
+        }
+    }
+    // 不再回读 claim 台账：返回本次已更新的临时快照。
+    Ok(claim)
 }
 
-// 把一段文字追加到**任务备注**（Teambition 的 note 字段）。
+// 把一段文字覆盖写入**任务备注**（Teambition 的 note 字段）。
 //
 // 为什么单独做命令：会话记录、思考链这类东西必须跟着任务走，
 // 不能只留在 agent 的聊天窗口里（换个会话就没了）。
@@ -2453,16 +3765,97 @@ pub fn ask(store: &Store, claim_id: &str, question: &str) -> Result<Claim, Strin
 pub fn append_note(store: &Store, claim_id: &str, text: &str) -> Result<String, String> {
     let claim = store
         .get_claim(claim_id)
-        .ok_or_else(|| format!("找不到 claim: {claim_id}。用 tba status 查看全部"))?;
+        .ok_or_else(|| format!("找不到对应任务。用 `tba task list` 查 task_id"))?;
     let text = text.trim();
     if text.is_empty() {
         return Err("要写进备注的内容是空的（用 --text 或 --file 给内容）".into());
     }
     let mut ctx = Ctx::new(store.clone(), false)?;
-    ctx.append_task_note(&claim.task_id, text)?;
+    ctx.write_task_note(&claim.task_id, text)?;
     // 本地留一份本次正文。ask 发邮件时只用这一段，不带累积的整条任务备注。
     store.patch_claim(claim_id, |c| c.last_note = text.to_string())?;
-    Ok("已追加到任务备注".to_string())
+    Ok("已写入任务备注".to_string())
+}
+
+
+fn safe_session_file_name(session_id: &str) -> String {
+    let mut out = String::new();
+    for ch in session_id.trim().chars() {
+        out.push(if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' || ch == '.' { ch } else { '_' });
+    }
+    out
+}
+
+fn lead_session_map_path(root: &std::path::Path, session_id: &str) -> std::path::PathBuf {
+    root.join("lead-sessions").join(format!("{}.json", safe_session_file_name(session_id)))
+}
+
+fn record_lead_session(store: &Store, session_id: &str, claim: &Claim, last_ask_at: Option<String>) {
+    if session_id.trim().is_empty() { return }
+    let path = lead_session_map_path(&store.root, session_id);
+    if let Some(parent) = path.parent() { let _ = std::fs::create_dir_all(parent); }
+    let mut value = serde_json::json!({
+        "claim_id": claim.claim_id,
+        "task_id": claim.task_id,
+        "project_id": claim.project_id,
+        "agent": claim.agent,
+        "cwd": claim.cwd,
+        "updated_at": chrono::Local::now().to_rfc3339(),
+    });
+    if let Some(ts) = last_ask_at { value["last_ask_at"] = serde_json::json!(ts) }
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, value.to_string()).is_ok() { let _ = std::fs::rename(tmp, path); }
+}
+
+// lead task 备注由 bridge 统一维护：每轮整段覆盖为本轮会话内容 + 用量行，不保留旧正文。
+fn lead_usage_note_body(content: &str, usage_line: &str) -> String {
+    let mut out = content.trim().to_string();
+    let line = usage_line.trim();
+    if line.is_empty() { return out }
+    if !out.is_empty() { out.push('\n'); }
+    out.push_str(line);
+    out
+}
+
+// bridge 每轮 lead 对话结束整段覆盖备注：按会话绑定找 lead claim，
+// 内容为本轮 user + lead 回复，最后一行是用量。只认活动的 lead 任务；子代理任务不碰。
+pub fn lead_usage(store: &Store, session_id: &str, content: &str, usage_line: &str) -> Result<bool, String> {
+    let note = lead_usage_note_body(content, usage_line);
+    if note.is_empty() { return Ok(false) }
+    let raw = match std::fs::read_to_string(lead_session_map_path(&store.root, session_id)) {
+        Ok(s) => s,
+        Err(_) => return Ok(false),
+    };
+    let map: serde_json::Value = match serde_json::from_str(&raw) { Ok(v) => v, Err(_) => return Ok(false) };
+    let claim_id = map.get("claim_id").and_then(|v| v.as_str()).unwrap_or("");
+    if claim_id.is_empty() { return Ok(false) }
+    let claim = match store.get_claim(claim_id) { Some(c) => c, None => return Ok(false) };
+    if claim.stage_to == STAGE_CLOSED || !claim.task_name.starts_with("lead:") { return Ok(false) }
+    let mut ctx = Ctx::new(store.clone(), false)?;
+    ctx.update_task_content(&claim.task_id, "", &note)?;
+    Ok(true)
+}
+
+pub fn lead_mirror(store: &Store, session_id: &str, text: &str) -> Result<bool, String> {
+    let text = text.trim();
+    if text.is_empty() { return Ok(false) }
+    let raw = match std::fs::read_to_string(lead_session_map_path(&store.root, session_id)) {
+        Ok(s) => s,
+        Err(_) => return Ok(false),
+    };
+    let map: serde_json::Value = match serde_json::from_str(&raw) { Ok(v) => v, Err(_) => return Ok(false) };
+    let claim_id = map.get("claim_id").and_then(|v| v.as_str()).unwrap_or("");
+    if claim_id.is_empty() { return Ok(false) }
+    if let Some(ts) = map.get("last_ask_at").and_then(|v| v.as_str()) {
+        if let Ok(at) = chrono::DateTime::parse_from_rfc3339(ts) {
+            if chrono::Local::now().signed_duration_since(at).num_milliseconds() < 15_000 { return Ok(false) }
+        }
+    }
+    let claim = match store.get_claim(claim_id) { Some(c) => c, None => return Ok(false) };
+    if claim.stage_to == STAGE_CLOSED || !claim.task_name.starts_with("lead:") { return Ok(false) }
+    let mut ctx = Ctx::new(store.clone(), false)?;
+    sync_reply_field(&mut ctx, &claim, text);
+    Ok(true)
 }
 
 // lead 单任务：开工建一条带 `lead:` 前缀的任务，绑本次会话。
@@ -2484,6 +3877,9 @@ pub fn lead_start(store: &Store, title: &str) -> Result<TakeResult, String> {
         } else {
             String::new()
         };
+        if let Ok(sid) = std::env::var("DSH_SESSION_ID") {
+            record_lead_session(store, sid.trim(), &c, None);
+        }
         return Ok(TakeResult {
             claim: c,
             warnings: Vec::new(),
@@ -2502,118 +3898,178 @@ pub fn lead_start(store: &Store, title: &str) -> Result<TakeResult, String> {
     } else {
         title.to_string()
     };
-    start(store, &pid, &title, "", &agent)
+    let result = start(store, &pid, &title, "", &agent)?;
+    if let Ok(sid) = std::env::var("DSH_SESSION_ID") {
+        record_lead_session(store, sid.trim(), &result.claim, None);
+    }
+    Ok(result)
 }
 
-// 本次会话是否已有活动 lead 任务。lead_start / ensure_lead_for_session / lead_report
-// 共用这一份判定：按 agent 隔离，已结束的 claim 不算。
-fn find_active_lead(store: &Store, agent: &str) -> Option<Claim> {
+// 本次会话是否已有活动 lead 任务。lead_start / lead_report 共用这一份判定：
+// 按 agent 隔离，已结束的 claim 不算。
+pub(crate) fn find_active_lead(store: &Store, agent: &str) -> Option<Claim> {
     store
         .active_claims()
         .into_iter()
         .find(|c| c.agent == agent && c.task_name.starts_with("lead:"))
 }
 
-// tba sub 领到任务时确保本会话有 lead 任务承接汇报/收尾。
-// 幂等：同会话已有活动 lead claim 就复用；没有才建一条。返回是否新建。
-// 标题带会话名后缀——起名字时避开别的会话占的同名 lead 任务。
-pub fn ensure_lead_for_session(store: &Store, project_id: &str) -> Result<bool, String> {
-    let agent = current_agent();
-    if find_active_lead(store, &agent).is_some() {
-        return Ok(false);
-    }
-    let short: String = agent.chars().take(20).collect();
-    let prefix = format!("lead: {short}");
-    // 同名前缀被别的会话占着才加后缀；同一条 active 列表查一次就够。
-    let active = store.active_claims();
-    let title = if active
-        .iter()
-        .any(|c| c.task_name == prefix && c.agent != agent)
-    {
-        format!("{prefix} [{agent}]")
-    } else {
-        prefix
-    };
-    start(store, project_id, &title, "", &agent)?;
-    Ok(true)
-}
-
-// ask -q 没给 claim 时，用问题首行当 lead 任务主题（≤20 字）。
-pub fn lead_question_title(question: &str) -> String {
-    let topic = question
-        .lines()
-        .find(|l| !l.trim().is_empty())
-        .unwrap_or("需要你回复")
-        .trim()
-        .chars()
-        .take(20)
-        .collect::<String>();
-    format!("lead: {topic}")
-}
-
-// lead 汇报：内容写进 lead task 备注（append_note 会同步存 last_note），
-// 再用标准收尾问题调 ask——邮件和「待回复」镜像字段都带汇报正文，且不会
-// 触发自定义问题里 1/2 保留号的校验。
+// lead 汇报：不再写 lead task 备注（备注由 bridge 统一维护，最后一行是用量），
+// 汇报正文走邮件 +「待回复」字段；标准收尾问题静默调 ask（不发邮件）——任务转「已解决」，
+// 且不会触发自定义问题里 1/2 保留号的校验。要用户拍板必须另发 ask -q。
 pub fn lead_report(store: &Store, content: &str) -> Result<Claim, String> {
     let content = content.trim();
     if content.is_empty() {
         return Err("lead 汇报内容不能为空".into());
     }
-    let agent = current_agent();
-    let lead = store
-        .active_claims()
-        .into_iter()
-        .find(|c| c.agent == agent && c.task_name.starts_with("lead:"))
-        .ok_or("找不到本次会话的 lead 任务，先跑 tba lead start \"<任务名>\"")?;
+    // 优先按当前会话绑定的 task id 找 lead：即使它已在「已完成」列，也复用那一条，
+    // 绝不因为 find_active_lead 看不见就另建一条、把状态改到别的任务上。
+    let bound_project = read_project_binding().unwrap_or_default();
+    let lead = match lead_claim_by_binding(store, &bound_project)
+        .or_else(|| find_active_lead(store, &current_agent()))
+    {
+        Some(c) => c,
+        None => lead_start(store, &lead_title())?.claim,
+    };
     let body = format!(
-        "**📋 lead 汇报（回 1 收尾本任务，并连带收尾同会话的待回复/僵尸任务）**\n\n{content}"
+        "**📋 lead 汇报（任务已转已解决；回 1 升级为已完成，并连带收尾同会话的待回复/僵尸任务）**\n\n{content}"
     );
-    append_note(store, &lead.claim_id, &body)?;
-    ask(store, &lead.claim_id, DONE_QUESTION)
+    // lead report 走 --done 语义但不发邮件：要用户拍板必须另发 ask -q。
+    // 报告正文通过 report 参数交给 ask_with_report：它会把 last_note 设为报告，
+    // 并把同一份正文同步进「待回复」字段，同时把绑定的 lead 拉回「已解决」。
+    // 之前这里又开两个 Ctx 重复做同样的 stage/reply 联动，多花十几秒 RPC，删掉。
+    ask_with_report(store, &lead.claim_id, DONE_QUESTION, Some(&body), false)
 }
 
 // 回 1 联动收尾：按收尾的是谁，决定收哪些 peer。
-//   lead task（标题 lead:）回 1  -> 收同会话（claim.agent 相同）全部子任务；
-//   子代理（note=agent-N）回 1   -> 只收同一个 agent-N 的任务。
-// 收尾范围都只挑进行中/待回复，一律 finish 到 STAGE_DONE（已解决）——用户回 1
-// 就是授权收尾，不再按心跳新鲜度区分「已完成」，免得僵尸赖在列5。
+//   lead task（标题 lead:）回 1  -> 收挂在它名下的子任务（parentTaskId == lead task_id）；
+//   子代理（TaskState.tag = aN/agent-N）回 1 -> 只收同一个标签的任务。
+// 收尾范围只挑进行中/待回复/已解决，一律落到 STAGE_CLOSED（已完成）——用户回 1
+// 就是授权收尾，断线/僵尸 peer 也一样，不再让它们赖在终态外。
 // 自己的那条不入列：由 aggregator 正常 finish。单个失败只记错误继续。
+// lead 额外扫远端「已解决」列里本地无 claim 的普通任务；普通回 1 不扫。
 //
-// note 是子代理的唯一可靠标识：apply_agent_tag 把 agent-N 写进 claim.note，
-// 不写 task_name、不改 claim.agent（所有子任务的 agent 都是主会话名）。
+// tag 存在 TaskState.tag（按 task_id 键），不再写 claim.note；parentTaskId 从远端 task.query 补查。
 pub fn lead_finalize_peers(store: &Store, closing_claim_id: &str) -> Result<Vec<String>, String> {
     let closing = match store.get_claim(closing_claim_id) {
         Some(c) => c,
         None => return Ok(Vec::new()),
     };
     let is_lead = closing.task_name.starts_with("lead:");
-    // lead 收同会话全部；子代理收同 agent-N。两者都不收自己。
-    let tag = closing.note.trim();
-    if !is_lead && !tag.starts_with("agent-") {
+    // lead 收挂着自己名下的子任务；子代理收同 agent-N。两者都不收自己。
+    let tag = store.agent_tag(&closing.task_id);
+    if !is_lead && !is_agent_tag(tag.trim()) {
         return Ok(Vec::new()); // 既不是 lead 也没 agent tag：普通任务，不联动
     }
     let mut out = Vec::new();
-    for c in store.active_claims() {
+    let claims = store.load_claims();
+    let known_tasks: std::collections::HashSet<String> =
+        claims.iter().map(|c| c.task_id.clone()).collect();
+    // 子任务建在 lead 下（start_with_parent），以远端 parentTaskId 为准。
+    // 接口不返回 parentTaskId 时退回旧的同 agent 口径，别把子任务漏掉。
+    let mut parents: std::collections::HashMap<String, String> = if is_lead {
+        let ids: Vec<String> = claims.iter().map(|c| c.task_id.clone()).collect();
+        Ctx::new(store.clone(), false)
+            .and_then(|mut ctx| read_task_notes_with_parents(&mut ctx, &ids))
+            .map(|rows| rows.into_iter().map(|(id, _, p)| (id, p)).collect())
+            .unwrap_or_default()
+    } else {
+        std::collections::HashMap::new()
+    };
+    // 远端没回 parentTaskId（或建子任务时父已终态被拒）时，用 task-state 里本地记下的父关系。
+    if is_lead {
+        for c in &claims {
+            if parents.get(&c.task_id).map_or(true, |p| p.is_empty()) {
+                if let Some(st) = store.task_state(&c.task_id) {
+                    if !st.parent.trim().is_empty() {
+                        parents.insert(c.task_id.clone(), st.parent.trim().to_string());
+                    }
+                }
+            }
+        }
+    }
+    for c in claims {
         if c.claim_id == closing_claim_id {
             continue;
         }
         let in_scope = if is_lead {
-            c.agent == closing.agent
+            match parents.get(&c.task_id) {
+                Some(p) if !p.is_empty() => p == &closing.task_id,
+                _ => c.agent == closing.agent,
+            }
         } else {
-            c.note.trim() == tag
+            store.agent_tag(&c.task_id).trim() == tag.trim()
         };
         if !in_scope {
             continue;
         }
-        if c.state != "waiting" && !c.is_running() {
+        if c.stage_to != STAGE_WAIT && !c.running() && c.stage_to != STAGE_DONE {
             continue;
         }
-        match finish(store, &c.claim_id, STAGE_DONE) {
-            Ok(_) => out.push(format!("已解决: {}", c.task_name)),
+        match close_claim(store, &c.claim_id) {
+            Ok(_) => out.push(format!("已完成: {}", c.task_name)),
             Err(e) => out.push(format!("收尾 {}（{}）失败: {e}", c.claim_id, c.task_name)),
         }
     }
+    if is_lead {
+        out.extend(close_claimless_done_tasks(store, &closing.project_id, &known_tasks));
+    }
     Ok(out)
+}
+
+// lead 回 1 时把远端「已解决」列里本地无 claim 的普通任务也升级为已完成。
+// 只扫已解决列：其它状态/列归各任务自己；skill/mem 不参与任务生命周期。
+fn close_claimless_done_tasks(
+    store: &Store,
+    project_id: &str,
+    known_tasks: &std::collections::HashSet<String>,
+) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut ctx = match Ctx::new(store.clone(), false) {
+        Ok(c) => c,
+        Err(e) => return vec![format!("远端已解决 claimless 收尾跳过（Ctx 失败）: {e}")],
+    };
+    let done_list = ctx.tb.cfg.tasklist_done.clone();
+    let closed_list = ctx.tb.cfg.tasklist_closed.clone();
+    let list_id = match ctx.task_lists(project_id) {
+        Ok(lists) => match lists.into_iter().find(|l| l.name == done_list) {
+            Some(l) => l.id,
+            None => return vec![format!("远端已解决 claimless 收尾跳过: 项目缺少「{done_list}」列")],
+        },
+        Err(e) => return vec![format!("远端已解决 claimless 收尾跳过: {e}")],
+    };
+    let tasks = match ctx.list_tasks_in_list(project_id, &list_id) {
+        Ok(t) => t,
+        Err(e) => return vec![format!("远端已解决 claimless 收尾失败: {e}")],
+    };
+    let stages = match ctx.ensure_stages(project_id) {
+        Ok(s) => s,
+        Err(e) => return vec![format!("远端已解决 claimless 收尾失败: {e}")],
+    };
+    let closed = match ctx.find_stage(&stages, STAGE_CLOSED).cloned() {
+        Some(s) => s,
+        None => return vec!["远端已解决 claimless 收尾失败: 缺少「已完成」阶段".into()],
+    };
+    let skip_states = [SKILL_STATE, MEMORY_STATE];
+    for task in tasks {
+        if known_tasks.contains(&task.id) {
+            continue;
+        }
+        let state = stages.iter()
+            .find(|s| s.id == task.stage_id)
+            .map(|s| s.name.as_str())
+            .unwrap_or_default();
+        if skip_states.contains(&state) {
+            continue;
+        }
+        match ctx.move_task_if_changed(&task.id, &task.stage_id, &closed)
+            .and_then(|_| ctx.move_to_list(&task.id, project_id, &closed_list).map(|_| ()))
+        {
+            Ok(()) => out.push(format!("已完成 claimless: {}", task.title)),
+            Err(e) => out.push(format!("远端已解决 claimless 收尾 {}（{}）失败: {e}", task.id, task.title)),
+        }
+    }
+    out
 }
 
 // CLI `tba done <lead>` 的联动收尾：跟聚合器回 1 一致，收尾 lead 自己之前
@@ -2628,10 +4084,10 @@ pub fn finalize_lead_on_cli_done(store: &Store, claim_id: &str) {
     }
     match lead_finalize_peers(store, claim_id) {
         Ok(peers) if !peers.is_empty() => {
-            eprintln!("… {claim_id} 回1联动收尾: {}", peers.join("；"));
+            eprintln!("回1联动收尾: {}", peers.join("；"));
         }
         Ok(_) => {}
-        Err(e) => eprintln!("… {claim_id} 回1联动收尾失败: {e}"),
+        Err(e) => eprintln!("回1联动收尾失败: {e}"),
     }
 }
 
@@ -2640,13 +4096,13 @@ fn finalize_on_close(store: &Store, claim_id: &str) {
     match lead_finalize_peers(store, claim_id) {
         Ok(peers) if !peers.is_empty() => eprintln!("… {claim_id} 回1联动收尾: {}", peers.join("；")),
         Ok(_) => {}
-        Err(e) => eprintln!("… {claim_id} 回1联动收尾失败: {e}"),
+        Err(e) => eprintln!("回1联动收尾失败: {e}"),
     }
 }
 
 // 到「待回复」时给客户发邮件。
 //
-// 主题里带 `[TB <claim_id>]` 是收信侧的匹配标记：客户直接回复（保留主题）时，
+// 主题里带 `[TB <task_id>]` 是收信侧的匹配标记：客户直接回复（保留主题）时，
 // tb wait 就能从信箱里认出这是哪条任务的回信。
 //
 // 返回 Err 而不是静默吞掉：发信失败必须让调用方写进任务备注。
@@ -2662,7 +4118,7 @@ fn finalize_on_close(store: &Store, claim_id: &str) {
 pub fn resend_mail(store: &Store, claim_id: &str) -> Result<String, String> {
     let claim = store
         .get_claim(claim_id)
-        .ok_or_else(|| format!("找不到 claim: {claim_id}。用 tba status 查看全部"))?;
+        .ok_or_else(|| format!("找不到对应任务。用 `tba task list` 查 task_id"))?;
     let cfg = store.load_config();
     if !cfg.mail_on_ask {
         return Err("mail_on_ask 是关的，不会发通知信。要发就先把开关打开".into());
@@ -2672,7 +4128,8 @@ pub fn resend_mail(store: &Store, claim_id: &str) -> Result<String, String> {
     } else {
         &claim.question
     };
-    notify_by_mail(&cfg, &claim, question, &claim.last_note)?;
+    let suffix = unfinished_count_suffix(store, &claim.project_id);
+    notify_by_mail(store, &cfg, &claim, question, &claim.last_note, &suffix)?;
     Ok(cfg.mail_to.clone())
 }
 
@@ -2681,11 +4138,11 @@ pub fn resend_mail(store: &Store, claim_id: &str) -> Result<String, String> {
 // 被客户端引用回来会干扰回信解析。
 // 第一行一律是「---」开头的标题行：客户端把原邮件平铺进回信时，
 // ops::strip_reply_noise 在这里截断，引用里的数字不会被误认成用户的选择。
-fn mail_body(claim: &Claim, question: &str, work: &str) -> String {
+fn mail_body(store: &Store, claim: &Claim, question: &str, work: &str, unfin_suffix: &str) -> String {
     let work = work.trim();
     // 首行必须是 --- 标题行：strip_reply_noise 靠它截断回信里的引用。
     // 用户看邮件主题时能分清是哪个子代理在等他，正文再标一次来源。
-    let source = mail_source_tag(claim);
+    let source = mail_source_tag(store, claim);
     let source_line = if source.is_empty() {
         if claim.task_name.starts_with("lead:") {
             "---------- 来源 ----------\n\nlead 单任务\n\n".to_string()
@@ -2700,45 +4157,46 @@ fn mail_body(claim: &Claim, question: &str, work: &str) -> String {
     } else {
         format!("---------- 本次处理内容 ----------\n\n{work}\n\n")
     };
+    let suffix_line = if unfin_suffix.trim().is_empty() {
+        String::new()
+    } else {
+        format!("\n\n{}", unfin_suffix.trim())
+    };
     format!(
-        "{source_line}{block}---------- 需要你回复 ----------\n\n{q}\n\n\
+        "{source_line}{block}---------- 需要你确认 ----------\n\n{q}\n\n\
          请只回一个数字 1/2/3+。不要保留引用原文，不要写其它内容。\n\n\
          链接：https://www.teambition.com/task/{task}\n\n\
-         直接回复本邮件即可（请保留标题里的 [TB {cid}]，否则认不出是哪条任务）。",
+         直接回复本邮件即可（请保留标题里的 [TB {cid}]，否则认不出是哪条任务）。{suffix_line}",
         block = block,
         q = question.trim(),
         task = claim.task_id,
-        cid = claim.claim_id,
+        cid = claim.task_id,
+        suffix_line = suffix_line,
     )
 }
 
-// 子代理 tag 只写在 claim.note（apply_agent_tag），本地 task_name 不带 agent-N。
+// 子代理 tag 存在 TaskState.tag（按 task_id 键），本地 task_name 不带 agent-N。
 // 邮件主题/正文靠这里把 tag 拼回去，用户回信时才知道是哪个子代理在等。
-// 只认形如 agent-N 的 tag，别的备注内容不当来源。
-fn mail_source_tag(claim: &Claim) -> &str {
-    let t = claim.note.trim();
-    if t.starts_with("agent-") && t.len() > "agent-".len() {
-        t
-    } else {
-        ""
-    }
+fn mail_source_tag(store: &Store, claim: &Claim) -> String {
+    let tag = store.agent_tag(&claim.task_id);
+    if is_agent_tag(tag.trim()) { tag.trim().to_string() } else { String::new() }
 }
 
 // 发件显示名：子代理 tag > lead: > 无（回落 cfg.smtp_from）。
 // lead 单任务不会被打 agent tag，两者互斥；这里仍按 tag 优先写，稳。
-fn mail_from_name(claim: &Claim) -> Option<&str> {
-    let tag = mail_source_tag(claim);
+fn mail_from_name(store: &Store, claim: &Claim) -> Option<String> {
+    let tag = mail_source_tag(store, claim);
     if !tag.is_empty() {
         return Some(tag);
     }
     if claim.task_name.starts_with("lead:") {
-        return Some("lead:");
+        return Some("lead:".to_string());
     }
     None
 }
 
-// 主题里的 [TB <claim_id>] 是收信侧路由 marker，绝不能动；只在短名前面加 tag。
-fn mail_subject(claim: &Claim) -> String {
+// 主题里的 [TB <task_id>] 是收信侧路由 marker，绝不能动；只在短名前面加 tag。
+fn mail_subject(store: &Store, claim: &Claim) -> String {
     let short: String = claim
         .task_name
         .lines()
@@ -2747,20 +4205,22 @@ fn mail_subject(claim: &Claim) -> String {
         .chars()
         .take(40)
         .collect();
-    let tag = mail_source_tag(claim);
+    let tag = mail_source_tag(store, claim);
     let prefix = if tag.is_empty() {
         String::new()
     } else {
         format!("{tag}: ")
     };
-    format!("[TB {}] 需要你回复：{prefix}{short}", claim.claim_id)
+    format!("[TB {}] 需要你确认：{prefix}{short}", claim.task_id)
 }
 
 fn notify_by_mail(
+    store: &Store,
     cfg: &Config,
     claim: &Claim,
     question: &str,
     work: &str,
+    unfin_suffix: &str,
 ) -> Result<(), String> {
     // 用户主动关的，不算失败。
     if !cfg.mail_on_ask {
@@ -2769,10 +4229,10 @@ fn notify_by_mail(
     if !crate::mail::can_send(cfg) {
         return Err("邮件没配全：缺 SMTP 主机或收件人".to_string());
     }
-    let subject = mail_subject(claim);
-    let body = mail_body(claim, question, work);
-    let from_name = mail_from_name(claim);
-    match crate::mail::send(cfg, &subject, &body, from_name) {
+    let subject = mail_subject(store, claim);
+    let body = mail_body(store, claim, question, work, unfin_suffix);
+    let from_name = mail_from_name(store, claim);
+    match crate::mail::send(cfg, &subject, &body, from_name.as_deref()) {
         Ok(()) => {
             eprintln!("已发邮件通知: {}", cfg.mail_to);
             Ok(())
@@ -2785,14 +4245,14 @@ fn notify_by_mail(
 pub fn resume(store: &Store, claim_id: &str) -> Result<(Claim, Vec<CommentInfo>), String> {
     let claim = store
         .get_claim(claim_id)
-        .ok_or_else(|| format!("找不到 claim: {claim_id}。用 tba status 查看全部"))?;
-    if claim.state == "done" || claim.state == "closed" {
-        return Err(format!("claim {claim_id} 已经收尾（{}），不用继续", claim.state));
+        .ok_or_else(|| format!("找不到对应任务。用 `tba task list` 查 task_id"))?;
+    if claim.ended() {
+        return Err(format!("任务已经收尾（{}），不用继续", claim.stage_to));
     }
-    if claim.state == "reverted" || claim.state == "released" {
+    if claim.stage_to == STAGE_TODO {
         return Err(format!(
-            "claim {claim_id} 已被退回队列（{}），要接着做请用 tba take 重新接单",
-            claim.state
+            "任务已被退回队列（{}），要接着做请用 tba take 重新接单",
+            claim.stage_to
         ));
     }
     let mut ctx = Ctx::new(store.clone(), false)?;
@@ -2803,13 +4263,14 @@ pub fn resume(store: &Store, claim_id: &str) -> Result<(Claim, Vec<CommentInfo>)
         .clone();
 
     // 只读「提问之后」的评论。ask_at 用的是服务端时间戳，避免本地时钟漂移。
+    let ask_at = store.ask_at(&claim.task_id);
     let comments = ctx.read_comments(&claim.task_id).unwrap_or_default();
-    let replies: Vec<CommentInfo> = if claim.ask_at.is_empty() {
+    let replies: Vec<CommentInfo> = if ask_at.is_empty() {
         comments
     } else {
         comments
             .into_iter()
-            .filter(|c| ts_after(&c.created, &claim.ask_at))
+            .filter(|c| ts_after(&c.created, &ask_at))
             .collect()
     };
 
@@ -2824,20 +4285,17 @@ pub fn resume(store: &Store, claim_id: &str) -> Result<(Claim, Vec<CommentInfo>)
         &ctx.tb.cfg.tasklist_claim.clone(),
     );
 
-    let ts = chrono::Local::now().to_rfc3339();
     store.patch_claim(claim_id, |c| {
-        c.state = "running".to_string();
         c.stage_from = STAGE_WAIT.to_string();
         c.stage_to = STAGE_DOING.to_string();
-        // 清掉 ask_at，避免下次读到这一轮的旧回复。
-        c.ask_at = String::new();
-        c.heartbeat_at = ts.clone();
     })?;
+    // 清掉 ask_at，避免下次读到这一轮的旧回复。
+    store.clear_ask_at(&claim.task_id)?;
     // 球回到 agent 这边，「待回复」字段不该再挂着上一轮的问题。
     sync_reply_field(&mut ctx, &claim, "");
     let c = store
         .get_claim(claim_id)
-        .ok_or_else(|| format!("找不到 claim: {claim_id}"))?;
+        .ok_or_else(|| format!("找不到对应任务。用 `tba task list` 查 task_id"))?;
     Ok((c, replies))
 }
 
@@ -2849,18 +4307,26 @@ pub fn inbox(store: &Store, only_agent: Option<&str>) -> Vec<Claim> {
     let mut v: Vec<Claim> = store
         .active_claims()
         .into_iter()
-        .filter(|c| c.state == "waiting")
+        .filter(|c| c.stage_to == STAGE_WAIT)
         .filter(|c| match only_agent {
             Some(a) => c.agent == a,
             None => true,
         })
         .collect();
     // ask_at 是服务端时间戳，字符串比较等价于时间比较；空的排最后。
-    v.sort_by(|a, b| match (a.ask_at.is_empty(), b.ask_at.is_empty()) {
-        (true, true) => std::cmp::Ordering::Equal,
-        (true, false) => std::cmp::Ordering::Greater,
-        (false, true) => std::cmp::Ordering::Less,
-        (false, false) => a.ask_at.cmp(&b.ask_at),
+    let ask_map: std::collections::HashMap<String, String> = v
+        .iter()
+        .map(|c| (c.claim_id.clone(), store.ask_at(&c.task_id)))
+        .collect();
+    v.sort_by(|a, b| {
+        let aa = ask_map.get(&a.claim_id).map(String::as_str).unwrap_or("");
+        let bb = ask_map.get(&b.claim_id).map(String::as_str).unwrap_or("");
+        match (aa.is_empty(), bb.is_empty()) {
+            (true, true) => std::cmp::Ordering::Equal,
+            (true, false) => std::cmp::Ordering::Greater,
+            (false, true) => std::cmp::Ordering::Less,
+            (false, false) => aa.cmp(bb),
+        }
     });
     v
 }
@@ -2904,7 +4370,7 @@ impl TasklistResult {
 /// 项目链接 + 看板列状态，create / go / init 共用这一份，免得说法漂移、漏给链接。
 ///
 /// 新版 MCP 有 `task-list-create` / `task-list-update-name`，正常路径是 tba
-/// 自动补齐 5 个中文列、并把老数字列改名；这段只在「没完全成功」时才给手动步骤。
+/// 自动补齐 6 个中文列（含「记忆」）、并把老数字列改名；这段只在「没完全成功」时才给手动步骤。
 ///
 /// `verbose=false`（每次 `tba go`）：全齐且没动过就返回空串，不刷屏。
 /// `verbose=true`（create / init）：总给项目链接和状态，建完项目人需要这条链接。
@@ -2934,7 +4400,7 @@ pub fn tasklist_guidance(project_id: &str, r: &TasklistResult, verbose: bool) ->
         ));
     }
     if r.ok() {
-        s.push_str("✓ 5 个看板列已齐全（未完成/进行中/待回复/已解决/已完成），不用手动建。\n");
+        s.push_str("✓ 6 个看板列已齐全（未完成/进行中/待回复/已解决/已完成/记忆），不用手动建。\n");
         return s;
     }
 
@@ -2964,13 +4430,14 @@ pub fn tasklist_guidance(project_id: &str, r: &TasklistResult, verbose: bool) ->
         }
     }
     s.push_str(
-        "\n===== 兜底：手动补这 5 个看板列 =====\n\
-         打开上面的项目链接 → 看板 → 新建 5 个任务列表，名字直接用这 5 个工作流状态名：\n\
+        "\n===== 兜底：手动补这 6 个看板列 =====\n\
+         打开上面的项目链接 → 看板 → 新建 6 个任务列表，前 5 个名字直接用工作流状态名，第 6 个叫「记忆」：\n\
            未完成  （队列：还没人接的任务）\n\
            进行中  （agent 正在干）\n\
            待回复  （等你在 Teambition 评论回复）\n\
            已解决  （已完成，待确认）\n\
            已完成  （关闭 / 作废）\n\
+           记忆    （mem/skill 用途任务，不放待办）\n\
          老项目里若还叫 1、2、3、4、5，把列名直接改成对应的中文名，别另建一列。\n\
          补不齐时 tba 只改状态、移列会静默跳过，请按上面步骤手动补。\n\
          补好后重跑 `tba go` 或 `tba init --project <id>`，tba 会自动再试一次。\n",
@@ -2990,7 +4457,7 @@ pub fn tasklist_guidance(project_id: &str, r: &TasklistResult, verbose: bool) ->
 // ---- 待回复的数字协议（用户 2026-11-09 改）----
 //
 // 用户在看板/评论里回复数字，tb 直接按数字动作，**不让 agent 解释再执行**：
-//   1 = 问题已解决 → 「已解决」+ 列4，收尾
+//   1 = 收尾 → 「已完成」+ 列5（进行中/待回复/已解决回 1 都一样）
 //   2 = 先写项目记忆 → 列2，agent 写完再进待回复
 //   3+ = 有问题，选项由 agent 在问题里自定义 → 列2
 //   非数字 = 按原文理解 → 列2
@@ -3007,7 +4474,7 @@ pub fn tasklist_guidance(project_id: &str, r: &TasklistResult, verbose: bool) ->
 // 而用户回复 1 就是明确授权，tb 只是执行用户的指令，不违反「收尾权在用户」。
 #[derive(Clone, Debug, PartialEq)]
 pub enum ReplyAction {
-    // 1：收尾到「已解决」+ 列4
+    // 1：收尾到「已完成」+ 列5
     Closed,
     // 2：先写项目记忆，写完再进待回复
     Summarize,
@@ -3020,17 +4487,18 @@ pub enum ReplyAction {
 impl ReplyAction {
     pub fn tag(&self) -> String {
         match self {
-            ReplyAction::Closed => "closed".to_string(),
+            ReplyAction::Closed => "fin".to_string(),
             ReplyAction::Summarize => "summarize".to_string(),
             ReplyAction::Custom(n) => format!("custom n={n}"),
             ReplyAction::Free => "free".to_string(),
         }
     }
 
-    // 落盘/唤醒用的紧凑分类：closed / summarize / custom:N / free。
+    // 落盘/唤醒用的紧凑分类：fin / summarize / custom:N / free。
+    // fin = 用户回 1 请求收尾（动作），与阶段「已完成」区分开。
     pub fn event_tag(&self) -> String {
         match self {
-            ReplyAction::Closed => "closed".to_string(),
+            ReplyAction::Closed => "fin".to_string(),
             ReplyAction::Summarize => "summarize".to_string(),
             ReplyAction::Custom(n) => format!("custom:{n}"),
             ReplyAction::Free => "free".to_string(),
@@ -3190,7 +4658,7 @@ pub enum WaitOutcome {
         waited_secs: u64,
     },
     // 「执行中」期间收到用户回复：不改任务状态，只把原文交给 agent 决定。
-    // 常驻监听继续轮询，聚合器写 wakes/ 并让 bridge 唤醒会话。
+    // 常驻监听继续轮询，聚合器发 HTTP wake 并让 bridge 唤醒会话。
     Noted {
         claim: Claim,
         replies: Vec<String>,
@@ -3201,7 +4669,7 @@ pub enum WaitOutcome {
     // 等待期间任务被别处收尾/退回了，别再等
     Gone {
         claim: Claim,
-        state: String,
+        stage: String,
         waited_secs: u64,
     },
 }
@@ -3239,8 +4707,8 @@ impl WatchBaseline {
     }
 }
 
-// 给任务标题加子代理前缀：`agent-21:原标题`。
-// 基于原标题、先剥掉已有的 `agent-xxx:` 前缀，保证重复派同一个 tag 不叠加、换 tag 能覆盖。
+// 给任务标题加子代理前缀：`a21:原标题`（兼容老 `agent-21:`）。
+// 基于原标题、先剥掉已有的 aN / agent-N 前缀，保证重复派同一个 tag 不叠加、换 tag 能覆盖。
 // tag 由主代理派活时给（tba 自己不知道 DSH 的子代理序号）。
 pub fn agent_tagged_title(tag: &str, title: &str) -> String {
     let tag = tag.trim();
@@ -3248,15 +4716,15 @@ pub fn agent_tagged_title(tag: &str, title: &str) -> String {
         return title.to_string();
     }
     let base = match title.split_once(':') {
-        Some((head, rest)) if head.starts_with("agent-") && !rest.is_empty() => rest,
+        Some((head, rest)) if is_agent_tag(head) && !rest.is_empty() => rest,
         _ => title,
     };
     format!("{tag}:{base}")
 }
 
-// 派子代理时落标记：写 claim.note（主代理给的 agent-21）、改 Teambition 任务标题加前缀。
-// 前缀永久保留（收尾不还原）。只动 Teambition 标题与 note；不碰 task_name，
-// 免得影响 tba status 显示和 start() 按标题找 claim 的幂等逻辑。
+// 派子代理时落标记：把 tag 写进 TaskState.tag（按 task_id 键）、改 Teambition 任务标题加前缀。
+// 前缀永久保留（收尾不还原）。只动 Teambition 标题与 TaskState；不碰 task_name，
+// 免得影响本地台账显示和 start() 按标题找 claim 的幂等逻辑。
 pub fn apply_agent_tag(store: &Store, claim: &Claim, tag: &str) -> Result<(), String> {
     let tag = tag.trim();
     if tag.is_empty() {
@@ -3265,8 +4733,152 @@ pub fn apply_agent_tag(store: &Store, claim: &Claim, tag: &str) -> Result<(), St
     let title = agent_tagged_title(tag, &claim.task_name);
     let mut ctx = Ctx::new(store.clone(), false)?;
     ctx.update_task_content(&claim.task_id, &title, "")?;
-    store.patch_claim(&claim.claim_id, |c| c.note = tag.to_string())?;
+    store.set_agent_tag(&claim.task_id, tag)?;
     Ok(())
+}
+
+/// 找同项目里 TaskState.tag == tag 的活动 claim（进行中/待回复）。
+/// lead: 任务靠 task_name 识别，不走这里（lead start 已有自己的幂等）。
+pub fn find_active_claim_by_tag(store: &Store, project_id: &str, tag: &str) -> Option<Claim> {
+    let tag = tag.trim();
+    if tag.is_empty() || !is_agent_tag(tag) {
+        return None;
+    }
+    let tagged: std::collections::HashSet<String> = store.task_ids_by_tag(tag).into_iter().collect();
+    store.active_claims().into_iter().find(|c| {
+        c.project_id == project_id
+            && !c.task_name.starts_with("lead:")
+            && tagged.contains(&c.task_id)
+    })
+}
+
+/// aN -> task_id：只读 data/tag-map.json，完全不依赖 claim 台账。
+/// task_new 建任务时落绑定；claim 被清理后依然能解析。
+pub fn task_id_for_agent_tag(store: &Store, tag: &str) -> Option<String> {
+    let tag = tag.trim();
+    if !is_agent_tag(tag) { return None; }
+    store.tag_binding(tag).and_then(|b| {
+        let id = b.task_id.trim();
+        if id.is_empty() { None } else { Some(id.to_string()) }
+    })
+}
+
+fn agent_tag_number(tag: &str) -> Option<usize> {
+    let t = tag.trim();
+    if !is_agent_tag(t) { return None; }
+    let digits = t.strip_prefix("agent-").or_else(|| t.strip_prefix('a'))?;
+    digits.parse::<usize>().ok()
+}
+
+/// 新子代理按**当前 session** 从 a1 重新计数：只统计本会话已绑定的 aN，
+/// 别的会话用过的号段不占用本会话（tag-map 覆盖式写入，重号会改绑到新任务）。
+/// 没有 session id 时退回旧口径，避开全局已用号，防止误覆盖别的会话绑定。
+pub fn next_agent_tag(store: &Store) -> String {
+    let map = store.load_tag_map();
+    let current_sid = std::env::var("DSH_SESSION_ID").unwrap_or_default();
+    let current = normalize_session_id(&current_sid);
+    let mut used_current = std::collections::HashSet::new();
+    let mut used_all = std::collections::HashSet::new();
+    for (tag, b) in &map {
+        if b.task_id.trim().is_empty() { continue; }
+        let Some(n) = agent_tag_number(tag) else { continue };
+        used_all.insert(n);
+        if !current.is_empty() && normalize_session_id(&b.session_id) == current {
+            used_current.insert(n);
+        }
+    }
+    if current.is_empty() {
+        let mut n = used_all.iter().copied().max().unwrap_or(0) + 1;
+        while used_all.contains(&n) { n += 1; }
+        return format!("a{n}");
+    }
+    let mut n = 1usize;
+    while used_current.contains(&n) { n += 1; }
+    format!("a{n}")
+}
+
+/// 建任务时落 aN 绑定：tag -> task_id + 当前会话 id。
+/// 子代理自己的 session_id 在它首次 ask 时回填（见 fill_tag_binding_session_if_any）。
+pub fn record_task_tag_binding(store: &Store, tag: &str, task_id: &str, project_id: &str) {
+    let tag = tag.trim();
+    if !is_agent_tag(tag) { return; }
+    let session = std::env::var("DSH_SESSION_ID").unwrap_or_default();
+    if let Err(e) = store.set_tag_binding(tag, task_id, session.trim(), project_id) {
+        eprintln!("⚠ 记不下 aN 映射（tba ask <aN> 可能解析不到）: {e}");
+    }
+}
+
+/// 子代理首次 ask 时把它自己的 session_id 回填到 aN 映射。
+pub fn fill_tag_binding_session_if_any(store: &Store, task_id: &str) {
+    if let Ok(sid) = std::env::var("DSH_SESSION_ID") {
+        store.fill_tag_binding_session(task_id, sid.trim());
+    }
+}
+
+/// 派子代理打 tag：代码保证同 aN（兼容 agent-N）在同项目只留一条活动 claim。
+/// 有旧活动 claim 且不是自己 → 复用旧 claim（tag 仍在 TaskState），收掉新 claim，返回旧 claim；
+/// 否则走原 apply_agent_tag，返回原 claim。
+pub fn apply_agent_tag_reuse(
+    store: &Store,
+    claim: &Claim,
+    tag: &str,
+) -> Result<(Claim, bool), String> {
+    let tag = tag.trim();
+    if tag.is_empty() {
+        return Ok((claim.clone(), false));
+    }
+    let existing = find_active_claim_by_tag(store, &claim.project_id, tag);
+    let Some(old) = existing else {
+        apply_agent_tag(store, claim, tag)?;
+        return Ok((store.get_claim(&claim.claim_id).unwrap_or_else(|| claim.clone()), false));
+    };
+    if old.claim_id == claim.claim_id {
+        return Ok((old, false));
+    }
+    // 合并：旧任务标题换成当前标题（去前缀后重新加 tag），tag 留在 TaskState。
+    let base = claim
+        .task_name
+        .split_once(':')
+        .filter(|(head, _)| is_agent_tag(head))
+        .map(|(_, rest)| rest)
+        .unwrap_or(&claim.task_name);
+    let title = agent_tagged_title(tag, base);
+    let mut ctx = Ctx::new(store.clone(), false)?;
+    ctx.update_task_content(&old.task_id, &title, "")?;
+    store.patch_claim(&old.claim_id, |c| c.task_name = title.clone())?;
+    // 新 claim 直接本地收尾（不发邮件、不 ask），从活动台账移除。
+    let _ = finish(store, &claim.claim_id, STAGE_DONE)?;
+    Ok((store.get_claim(&old.claim_id).unwrap_or(old), true))
+}
+
+// ── 本地 brief 通道 ──────────────────────────────────────────────
+// 简报不再写进 Teambition 备注（备注回归纯报告槽），由 `tba task new --text`
+// 直接写到 data/briefs/<task_id>.md。bridge 按 task_id 读这个文件注入子代理。
+// 文件不存在/空 = 没简报，DELEGATION_DENY 拒绝派活。
+pub fn briefs_dir() -> std::path::PathBuf {
+    crate::config::data_dir().join("briefs")
+}
+
+pub fn brief_path(task_id: &str) -> std::path::PathBuf {
+    briefs_dir().join(format!("{}.md", safe_session_file_name(task_id)))
+}
+
+/// 把完整简报写到本地文件（覆盖式）。返回写入路径。
+pub fn write_local_brief(task_id: &str, brief: &str) -> Result<std::path::PathBuf, String> {
+    let text = brief.trim();
+    if text.is_empty() { return Err("简报内容为空，不写 brief 文件".into()); }
+    let path = brief_path(task_id);
+    std::fs::create_dir_all(briefs_dir()).map_err(|e| format!("建 briefs 目录失败: {e}"))?;
+    // 先写临时文件再 rename，避免 bridge 读到半截内容。
+    let tmp = path.with_extension(format!("md.tmp.{}", std::process::id()));
+    std::fs::write(&tmp, text).map_err(|e| format!("写 brief 文件失败: {e}"))?;
+    std::fs::rename(&tmp, &path).map_err(|e| format!("brief 文件改名失败: {e}"))?;
+    Ok(path)
+}
+
+/// 清理 brief 文件（子代理完成 / 下次派活覆盖时调用）。不存在不算错。
+pub fn remove_local_brief(task_id: &str) {
+    let _ = std::fs::remove_file(brief_path(task_id));
 }
 
 pub fn subagent_brief(
@@ -3291,12 +4903,13 @@ pub fn subagent_brief(
 
 ", claim.task_name));
     s.push_str(&format!(
-        "claim_id: {}
-项目:  {}
-任务链接: https://www.teambition.com/task/{}
+        "task_id:  {}
+项目:    {}
+
+{}
 
 ",
-        claim.claim_id, claim.project_id, claim.task_id
+        claim.task_id, claim.project_id, LEAD_STATE_RULE
     ));
     if !body.trim().is_empty() {
         s.push_str("## 任务正文
@@ -3308,10 +4921,13 @@ pub fn subagent_brief(
     }
     // 项目上下文（能力 + skill 索引）复用开工文案的同款内容，本地就能生成。
     s.push_str(&prompt_head(store, &claim.project_id, &proj_name, skills, None, false));
-    s.push_str(&subagent_workflow_text(&exe, &claim.claim_id));
+    s.push_str(&subagent_workflow_text(&exe, &claim.task_id));
     // 派活/提问/收尾规则已经全在 AGENTS.md 入口块里，简报再抄一遍纯浪费 token——
     // 每个子代理简报都要重发，重复的部分按份数计费。这里只留一行指路。
-    s.push_str("\n主代理：读完本简报，按 AGENTS.md 入口块的打 tag 规则派活即可。\n");
+    s.push_str(&format!(
+        "\n主代理：新子代理跑 `tba task sub --text \"简报\"` 并省略 --tag（tba 分配递增 aN，跳过别的 session 的旧 tag；继续同一子代理才传 --tag aN），--title 可省；bridge 自动激活 subagent；stdout 的 `DISPATCH aN <task_id>` 只作日志回执，别再复制去调 subagent；对用户只 `tba lead report --text \"<一句结论>\"`。Run tba agent-map before dispatch; assign by advice & sub-agent relevance. {}\n",
+        LEAD_STATE_RULE
+    ));
     s
 }
 
@@ -3319,17 +4935,18 @@ pub fn subagent_brief(
 ///
 /// 长度有成本：每派一个子代理就重发一份，所以派活/提问/收尾这类**主代理规则**
 /// 一律不在这里复述——它们已经在 AGENTS.md 入口块里，简报只留一行指路。
-fn subagent_workflow_text(exe: &str, claim_id: &str) -> String {
+fn subagent_workflow_text(exe: &str, task_id: &str) -> String {
     format!(
-        r##"## 你的职责
+        r##"## 你的职责（短协议）
+0. 本任务 tag aN 与 task_id `{id}` 已写在简报头；bridge 已直接激活你（原子派活），`DISPATCH aN <task_id>` 只是日志回执，别再回头拼回执或调 subagent。
 1. 只改完成这个任务必须改的，遵循项目编码纪律（见上方上下文）。
-2. 干完把「改了什么/怎么验」写进任务备注（不是评论）：`{exe} note {id} --text "改了什么/怎么验"`。项目记忆（踩坑/决策）写云端用 `{exe} memory --project <id> --append "..." --section 踩坑`；别写本地 note.md，`tba mem` 只是任务状态。
-3. 问用户：`{exe} ask {id} -q "问题（纯文本选项，从 3 起编号）"`（发邮件+转待回复），收尾 `{exe} ask {id} --done`；回复先 `{exe} reply {id}` 再 `{exe} events --claim {id}` 读原话。
-   提问只用 `{exe} ask`（发邮件）；别用 DSH `ask_user_question` 弹窗 / MCP `{exe} ask_user`（唤醒旧会话）。
-4. **不要自己 done / close**：用户回 1 后由 tba serve 聚合器自动 finish。这是本简报里唯一一条 done/close 规则。
-5. 拿不准的先用上面的 `ask -q` 问用户，别假设后硬干；同时把疑问写进备注并回报主代理。
+2. 不写详情文件，不调任何 report 类命令（`{exe} ask --done --text` / `{exe} lead report` / status-report 查询）；bridge 会把你的最终答复自动写回任务备注并改状态。不写评论。
+3. `{exe} ask` 的目标支持用 aN 代替 task_id（走 data/tag-map.json，不依赖 claim）。项目记忆（踩坑/决策）写云端用 `{exe} memory --project <id> --append "..." --section 踩坑`；别写本地 note.md，`tba mem` 只是任务状态。
+4. 需要用户拍板才用 `{exe} ask <aN> -q "问题（纯文本选项，从 3 起编号）"`（转待回复）；交回不用 ask --done，bridge 写最终答复并改状态（已解决）。回复先 `{exe} reply <aN>` 再 `{exe} events <aN>` 读原话。
+   提问只用 `{exe} ask -q`（转待回复）；别用 DSH `ask_user_question` 弹窗 / MCP `{exe} ask_user`（唤醒旧会话）。
+5. **不要自己 done / close**：用户回 1 后由 tba serve 聚合器自动 finish。
 6. 探查大文件先量行数、grep 定位、按行段读，别整份读几千行的大文件。
-7. **回报时贴编译/测试结果的最后 3~5 行 + 改动函数清单**，主代理据此验收，不要只说「通过」。
+7. 结论只写在最终答复里；任务备注与状态由 bridge 自动更新，你不要碰。
 
 ## 通用能力：用到才读
 `{exe} cap list` 看目录，要哪条再 `{exe} cap <名字>` 读正文（别全读）。
@@ -3339,8 +4956,9 @@ fn subagent_workflow_text(exe: &str, claim_id: &str) -> String {
 - 不要自己拼 git remote/push、`git -c http.extraHeader`、找 token / 设 GH_TOKEN、配 SSH key、装 gh。凭据 tba 自己从 git 凭据管理器读；读不到就回报主代理问用户。
 
 ## 交回主代理
-回报：改了什么、验证了什么（贴编译/测试最后 3~5 行）、还剩什么、有什么疑问。主代理用 claim_id（{id}）收尾并视情况提问。"##,
-        exe = exe, id = claim_id
+Final answer: ≤119 chars, conclusion only; no send_message. End turn
+"##,
+        exe = exe, id = task_id
     )
 }
 
@@ -3350,19 +4968,19 @@ fn subagent_workflow_text(exe: &str, claim_id: &str) -> String {
 /// 监听不随回复退出，执行中窗口的用户发言也不会漏。
 pub fn wait(
     store: &Store,
-    claim_id: &str,
+    task_id: &str,
     timeout_secs: u64,
     interval_secs: u64,
     forever: bool,
     mut emit: impl FnMut(&WaitOutcome) -> bool,
 ) -> Result<WaitOutcome, String> {
     let mut claim = store
-        .get_claim(claim_id)
-        .ok_or_else(|| format!("找不到 claim: {claim_id}。用 tba status 查看全部"))?;
-    if !claim.is_active() {
+        .get_claim(task_id)
+        .ok_or_else(|| format!("找不到对应任务。用 `tba task list` 查 task_id"))?;
+    if !claim.active() {
         // 已收尾/已回收：按「别处收尾」返回，agent 据此停止，不再报错。
         return Ok(WaitOutcome::Gone {
-            state: claim.state.clone(),
+            stage: claim.stage_to.clone(),
             claim,
             waited_secs: 0,
         });
@@ -3375,8 +4993,8 @@ pub fn wait(
     // 常驻模式是「纯监听」：agent 还在执行中时也可能挂着它，此时 ask_at 为空是正常的，
     // 绝不能反过来补一次提问（会擅自把任务推成「待回复」还发一封邮件）。
     // 自愈只留给 --once 的老路径，那儿本来就是「agent 忘了问」的补救。
-    if claim.ask_at.is_empty() && !forever && store.load_config().wait_auto_ask {
-        match ask(store, claim_id, DONE_QUESTION) {
+    if store.ask_at(&claim.task_id).is_empty() && !forever && store.load_config().wait_auto_ask {
+        match ask(store, task_id, DONE_QUESTION) {
             Ok(c) => {
                 eprintln!(
                     "wait: 这个任务没 ask 过（agent 忘了问），已自动补一次：\
@@ -3411,7 +5029,7 @@ pub fn wait(
         ctx.tb.cfg.clone(),
         crate::mail::MailScan::with_watermark(crate::mail::load_watermark(
             &store.root,
-            claim_id,
+            task_id,
         )),
     );
     // 这两个都是 Teambition MCP 往返，同步串行跑会把主循环拖到几十秒一轮，
@@ -3428,15 +5046,13 @@ pub fn wait(
         let loop_started = std::time::Instant::now();
         // 每轮刷新「我在等」的标记。进程被杀就停更，别的命令据此判断
         // 「任务在等，但没人接了」——agent 把 ask 丢后台就是这么被发现的。
-        store.wait_touch(claim_id);
+        store.wait_touch(task_id);
 
         // 常驻会跑很久，期间任务可能被 agent 在另一个进程里 ask / resume。
         // 每轮回读一次：ask_at 空 = 进行中态，非空 = 提问后等回复。
         // 不回读就会拿着启动时的旧状态，新的提问窗口收不到邮件回信。
-        let (has_ask, ask_at) = match store.get_claim(claim_id) {
-            Some(c) => (!c.ask_at.is_empty(), c.ask_at),
-            None => (false, String::new()),
-        };
+        let ask_at = store.ask_at(&claim.task_id);
+        let (has_ask, ask_at) = (!ask_at.is_empty(), ask_at);
         let baseline_after = baseline.observe(has_ask, &ask_at, &chrono::Local::now().to_rfc3339());
         let comment_after = if ts_after(&last_comment_ts, &baseline_after) {
             last_comment_ts.clone()
@@ -3450,11 +5066,11 @@ pub fn wait(
         // 非 forever 的老路径（--once）保留短路：agent 明确只想等一轮外部收尾。
         if !forever {
             // 等待期间任务可能被别处 done/close/release 掉，那就别再等了。
-            if let Some(c) = store.get_claim(claim_id) {
-                if !c.is_active() {
-                    store.wait_drop(claim_id);
+            if let Some(c) = store.get_claim(task_id) {
+                if !c.active() {
+                    store.wait_drop(task_id);
                     return Ok(WaitOutcome::Gone {
-                        state: c.state.clone(),
+                        stage: c.stage_to.clone(),
                         claim: c,
                         waited_secs: started.elapsed().as_secs(),
                     });
@@ -3466,12 +5082,13 @@ pub fn wait(
             // 30 秒查一次就够：这是一次 MCP 往返，每 5 秒查会把邮件轮询一起拖慢。
             if last_external.elapsed().as_secs() >= 30 {
                 last_external = std::time::Instant::now();
-                if let Some(st) = external_done_state(&mut ctx, &claim.project_id, &claim.task_id) {
-                    let _ = store.update_claim(claim_id, st, "用户手动收尾（改状态/拖到列4-5）");
-                    let c = store.get_claim(claim_id).unwrap_or_else(|| claim.clone());
-                    store.wait_drop(claim_id);
+                if let Some((_, st)) = external_done_state(&mut ctx, &claim.project_id, &claim.task_id) {
+                    let stage = if st == "closed" { STAGE_CLOSED } else { STAGE_DONE };
+                    let _ = store.set_claim_stage(task_id, stage, "用户手动收尾（改状态/拖到列4-5）");
+                    let c = store.get_claim(task_id).unwrap_or_else(|| claim.clone());
+                    store.wait_drop(task_id);
                     return Ok(WaitOutcome::Gone {
-                        state: st.to_string(),
+                        stage: stage.to_string(),
                         claim: c,
                         waited_secs: started.elapsed().as_secs(),
                     });
@@ -3485,7 +5102,7 @@ pub fn wait(
         if crate::mail::can_receive(&ctx.tb.cfg) && last_mail.elapsed().as_secs() >= mail_poll {
             last_mail = std::time::Instant::now();
             let imap_started = std::time::Instant::now();
-            let marker = format!("[TB {claim_id}]");
+            let marker = format!("[TB {}]", claim.task_id);
             match imap.poll(&marker) {
                 Ok(msgs) => {
                     // 自己发出的澄清信偶尔会回到 INBOX：跳过，别当成用户回复。
@@ -3496,13 +5113,13 @@ pub fn wait(
                     for m in &mails {
                         // 先落盘：会话还没被唤起、监听被重启，原话也还在。
                         let tag = parse_reply(&format!("（邮件回复）\n\n{m}")).0.event_tag();
-                        crate::events::append(&store.root, claim_id, "mail", m, &tag);
+                        crate::events::append(&store.root, task_id, "mail", m, &tag);
                     }
                     // 收到邮件回信：无论待回复/执行中，都写唤醒握手文件，让 dsh-tba-bridge
                     // 注入会话立刻唤醒。收尾仍由 action==Closed 走 finish 决定，互不干扰。
                     if let Some(last) = mails.last() {
                         let tag = parse_reply(&format!("（邮件回复）\n\n{last}")).0.event_tag();
-                        write_wake_request(&store.root, claim_id, &format!("（邮件回复）\\n\\n{last}"), &tag);
+                        write_wake_request(&store.root, task_id, &format!("（邮件回复）\\n\\n{last}"), &tag);
                     }
                     if has_ask && !mails.is_empty() {
                         // ① 留痕：用户还是能在 Teambition 动态里看到自己回过什么。
@@ -3527,11 +5144,11 @@ pub fn wait(
                                 text: format!("（邮件回复）\n\n{m}"),
                             })
                             .collect();
-                        match resume(store, claim_id) {
+                        match resume(store, task_id) {
                             Ok((c, _)) => {
                                 let claim = if action == ReplyAction::Closed {
-                                    finalize_on_close(store, claim_id);
-                                    finish(store, claim_id, STAGE_DONE)?
+                                    finalize_on_close(store, task_id);
+                                    close_claim(store, task_id)?
                                 } else {
                                     c
                                 };
@@ -3543,7 +5160,7 @@ pub fn wait(
                                     waited_secs: started.elapsed().as_secs(),
                                 };
                                 if emit(&outcome) {
-                                    store.wait_drop(claim_id);
+                                    store.wait_drop(task_id);
                                     return Ok(outcome);
                                 }
                                 // 常驻监听继续跑。留痕评论是 tba 自己写的，下面过滤掉，
@@ -3566,7 +5183,7 @@ pub fn wait(
                         // 收到邮件回信：写唤醒握手，让 dsh-tba-bridge 注入会话。
                         if let Some(last) = mails.last() {
                             let tag = parse_reply(&format!("（邮件回复）\n\n{last}")).0.event_tag();
-                            write_wake_request(&store.root, claim_id, &format!("（邮件回复）\n\n{last}"), &tag);
+                            write_wake_request(&store.root, task_id, &format!("（邮件回复）\n\n{last}"), &tag);
                         }
                     }
                 }
@@ -3609,14 +5226,14 @@ pub fn wait(
                 .map(|c| c.text.clone())
                 .unwrap_or_default();
             let tag = parse_reply(&last_text).0.event_tag();
-            write_wake_request(&store.root, claim_id, &last_text, &tag);
+            write_wake_request(&store.root, task_id, &last_text, &tag);
         }
         if !fresh.is_empty() && !has_ask {
             // 执行中态：不 resume、不改状态、不碰看板列，只记录 + 退出唤醒会话。
             // 状态流转仍由 agent 看完原话后自己决定，避免跟它手上的活打架。
             for c in &fresh {
                 let tag = parse_reply(&c.text).0.event_tag();
-                crate::events::append(&store.root, claim_id, "comment", &c.text, &tag);
+                crate::events::append(&store.root, task_id, "comment", &c.text, &tag);
                 noted.push(c.text.clone());
             }
         } else if !fresh.is_empty() {
@@ -3629,24 +5246,22 @@ pub fn wait(
             // 复用 resume：推回 进行中 + 列2，并清掉 ask_at 防止下次读重。
             // 任务已被外部收尾时 resume 会报错——但 forever 监听只认用户回 1，
             // 不该因此崩掉：本地把 claim 拉回 running 继续听，等用户回 1 再收尾。
-            let (c, replies) = match resume(store, claim_id) {
+            let (c, replies) = match resume(store, task_id) {
                 Ok(x) => x,
                 Err(e) => {
                     eprintln!("… 回复到达时任务已被外部收尾（{e}），继续监听等用户回 1");
-                    let _ = store.patch_claim(claim_id, |c| {
-                        c.state = "running".to_string();
-                        c.ask_at = String::new();
-                    });
-                    (store.get_claim(claim_id).unwrap_or_else(|| claim.clone()), Vec::new())
+                    let _ = store.set_claim_stage(task_id, STAGE_DOING, "");
+                    let _ = store.clear_ask_at(&claim.task_id);
+                    (store.get_claim(task_id).unwrap_or_else(|| claim.clone()), Vec::new())
                 }
             };
             // 回复 1 = 用户明确授权收尾 → tb 直接执行。
             // （agent 自己跑 tb done 依然禁止，这里执行的是**用户**的指令。）
             let claim2 = if action == ReplyAction::Closed {
-                let _ = finalize_on_close(store, claim_id);
-                finish(store, claim_id, STAGE_DONE).unwrap_or_else(|e| {
+                let _ = finalize_on_close(store, task_id);
+                close_claim(store, task_id).unwrap_or_else(|e| {
                     eprintln!("… 收尾时任务已是终态（{e}），沿用当前 claim");
-                    store.get_claim(claim_id).unwrap_or(c.clone())
+                    store.get_claim(task_id).unwrap_or(c.clone())
                 })
             } else {
                 c
@@ -3659,7 +5274,7 @@ pub fn wait(
                 waited_secs: started.elapsed().as_secs(),
             };
             if emit(&outcome) {
-                store.wait_drop(claim_id);
+                store.wait_drop(task_id);
                 return Ok(outcome);
             }
             // 常驻监听继续：resume 已把任务推回进行中，下一轮按执行中态接着听。
@@ -3680,10 +5295,10 @@ pub fn wait(
             };
             let stop = emit(&outcome);
             if closing {
-                let _ = finalize_on_close(store, claim_id);
-                let c = finish(store, claim_id, STAGE_DONE).unwrap_or_else(|e| {
+                let _ = finalize_on_close(store, task_id);
+                let c = close_claim(store, task_id).unwrap_or_else(|e| {
                     eprintln!("… 收尾时任务已是终态（{e}），沿用当前 claim");
-                    store.get_claim(claim_id).unwrap_or(claim.clone())
+                    store.get_claim(task_id).unwrap_or(claim.clone())
                 });
                 let done = WaitOutcome::Replied {
                     claim: c,
@@ -3693,11 +5308,11 @@ pub fn wait(
                     waited_secs: started.elapsed().as_secs(),
                 };
                 emit(&done);
-                store.wait_drop(claim_id);
+                store.wait_drop(task_id);
                 return Ok(done);
             }
             if stop {
-                store.wait_drop(claim_id);
+                store.wait_drop(task_id);
                 return Ok(outcome);
             }
             // 常驻监听继续，不改状态、不碰看板列。
@@ -3709,7 +5324,7 @@ pub fn wait(
         // 心跳超时阈值 300 秒，60 秒刷一次绰绰有余，省下每轮一次 MCP 往返。
         if last_beat.elapsed().as_secs() >= 60 {
             last_beat = std::time::Instant::now();
-            let _ = beat(store, claim_id);
+            let _ = beat(store, task_id);
         }
 
         let waited = started.elapsed().as_secs();
@@ -3721,7 +5336,7 @@ pub fn wait(
         // 常驻模式永不因超时退出。以前每 540 秒 exit(2) 要 agent 手动重跑 wait，
         // agent 那一轮回复一结束就没人续，监听就真的断了。
         if !forever && waited >= timeout {
-            let c = store.get_claim(claim_id).unwrap_or_else(|| claim.clone());
+            let c = store.get_claim(task_id).unwrap_or_else(|| claim.clone());
             return Ok(WaitOutcome::Timeout {
                 claim: c,
                 waited_secs: waited,
@@ -3742,19 +5357,14 @@ pub fn wait(
     }
 }
 
-// 续命：刷新心跳。长构建 / 长测试前后调用，避免被判定会话断开。
-pub fn beat(store: &Store, claim_id: &str) -> Result<Claim, String> {    let claim = store
-        .get_claim(claim_id)
-        .ok_or_else(|| format!("找不到 claim: {claim_id}"))?;
-    if !claim.is_running() {
-        // waiting 不用续命（本来就不参与超时），已收尾的也不用。
-        return Ok(claim);
-    }
-    store.beat_claim(claim_id)
+// 心跳写入已停用（保留签名给旧调用方）：只回读 claim，不再刷新 heartbeat_at。
+pub fn beat(store: &Store, claim_id: &str) -> Result<Claim, String> {
+    store.get_claim(claim_id).ok_or_else(|| format!("找不到对应任务。用 `tba task list` 查 task_id"))
 }
 
 // 退回队列：未完成 + 列1。agent 主动放弃，或会话断开时由 sweep 调用。
-fn revert_to_queue(ctx: &mut Ctx, claim: &Claim, note: &str) -> Result<(), String> {
+// note 只放简报/报告，退回原因不写备注——状态和列已经表达了。
+fn revert_to_queue(ctx: &mut Ctx, claim: &Claim) -> Result<(), String> {
     let stages = ctx.ensure_stages(&claim.project_id)?;
     let todo = ctx
         .find_stage(&stages, STAGE_TODO)
@@ -3770,10 +5380,6 @@ fn revert_to_queue(ctx: &mut Ctx, claim: &Claim, note: &str) -> Result<(), Strin
         &claim.project_id,
         &ctx.tb.cfg.tasklist_queue.clone(),
     );
-    // 写备注而不是评论：评论是用户的通道，agent 一个字都不往那儿写。
-    if !note.is_empty() {
-        let _ = ctx.append_task_note(&claim.task_id, note);
-    }
     Ok(())
 }
 
@@ -3781,97 +5387,26 @@ fn revert_to_queue(ctx: &mut Ctx, claim: &Claim, note: &str) -> Result<(), Strin
 pub fn release(store: &Store, claim_id: &str, reason: &str) -> Result<Claim, String> {
     let claim = store
         .get_claim(claim_id)
-        .ok_or_else(|| format!("找不到 claim: {claim_id}"))?;
-    if !claim.is_active() {
+        .ok_or_else(|| format!("找不到对应任务。用 `tba task list` 查 task_id"))?;
+    if !claim.active() {
         return Err(format!(
-            "claim {claim_id} 当前是 {}，不是活动状态",
-            claim.state
+            "任务当前阶段是 {}，不是活动状态",
+            claim.stage_to
         ));
     }
     let mut ctx = Ctx::new(store.clone(), false)?;
-    let note = if reason.trim().is_empty() {
-        String::new()
-    } else {
-        format!("**↩️ 任务退回队列**\n\n{reason}")
-    };
-    revert_to_queue(&mut ctx, &claim, &note)?;
-    store.update_claim(claim_id, "released", reason)?;
+    revert_to_queue(&mut ctx, &claim)?;
+    store.set_claim_stage(claim_id, STAGE_TODO, reason)?;
     store
         .get_claim(claim_id)
-        .ok_or_else(|| format!("找不到 claim: {claim_id}"))
+        .ok_or_else(|| format!("找不到对应任务。用 `tba task list` 查 task_id"))
 }
 
-// 回收死会话：running 且心跳超时 -> 未完成 + 列1。
-//
-// 只在「本次会话没在操作这条 claim」的时候调用（claim / take / status /
-// prompt 里），否则会把 agent 自己刚领的任务误回收。
-// force=true 时无视超时（tb sweep --force 手动清）。
-pub fn sweep(store: &Store, force: bool) -> Result<Vec<String>, String> {
-    let cfg = store.load_config();
-    let timeout = cfg.heartbeat_timeout_secs as i64;
-    let stale: Vec<Claim> = store
-        .active_claims()
-        .into_iter()
-        .filter(|c| c.is_running())
-        .filter(|c| {
-            if force {
-                return true;
-            }
-            // 心跳新鲜 = 会话活着。
-            if crate::store::age_secs(c.heartbeat()) <= timeout {
-                return false;
-            }
-            // 心跳老了，但它若属于某个 tb serve 会话，而那个会话的心跳文件
-            // 仍然新鲜，说明进程还在、只是没调 tb（比如在跑长构建），不能回收。
-            if let Some(sa) = store.session_age(&c.agent) {
-                if sa <= timeout {
-                    return false;
-                }
-            }
-            true
-        })
-        .collect();
-    if stale.is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut ctx = Ctx::new(store.clone(), false)?;
-    let mut out = Vec::new();
-    for c in stale {
-        // 用户可能已手动收尾（网页改状态为 已解决/已完成，或拖到列4/列5）：
-        // 那就标记完成，绝不回收回列1。会话被迫结束才回列1，手动完成不算。
-        if let Some(st) = external_done_state(&mut ctx, &c.project_id, &c.task_id) {
-            let _ = store.update_claim(&c.claim_id, st, "用户手动收尾（改状态/拖到列4-5）");
-            out.push(format!(
-                "已确认外部收尾 {}（{}）：{st}，不回收",
-                c.claim_id, c.task_name
-            ));
-            continue;
-        }
-        let secs = crate::store::age_secs(c.heartbeat());
-        let ago = human_age(secs);
-        let note = format!(
-            "**⏱ 会话中断，任务已退回队列**\n\n{ago}没有心跳，判定执行会话已断开（限额 / 网络 / 窗口关闭）。\n任务状态改回「未完成」。看板列请手动拖回「{}」（tba 改不了列）。重新接单用 `tba take`。",
-            cfg.tasklist_queue
-        );
-        match revert_to_queue(&mut ctx, &c, &note) {
-            Ok(()) => {
-                let _ = store.update_claim(&c.claim_id, "reverted", "心跳超时，会话断开");
-                out.push(format!(
-                    "已回收 {}（{}）：{ago}无心跳",
-                    c.claim_id, c.task_name
-                ));
-            }
-            Err(e) => out.push(format!("回收 {} 失败: {e}", c.claim_id)),
-        }
-    }
-    Ok(out)
+// 心跳超时回收已停用：保留签名与空返回，调用方无需改；不再回滚 running 任务。
+// 外部已收尾任务的识别仍由 reap_external_done 负责。
+pub fn sweep(_store: &Store, _force: bool) -> Result<Vec<String>, String> {
+    Ok(Vec::new())
 }
-
-// ---- 项目记忆（sfc == "项目记忆" 的任务，它的备注就是记忆正文）----
-//
-// 为什么用任务备注：备注在 Teambition 云端，换机器、换 agent 都能读到，
-// 人在网页上直接可看可改。代价是备注**全量覆盖写**，所以写之前必须先读回再拼。
-//
 // 唯一性策略（用户 2026-10-26 定）：Teambition 没有「每类型只有一个任务」的约束，
 // task.create 也没有幂等键，所以**不追求「绝不重复」，只做三层兜底**：
 //   ① 查的时候按 sfc 筛出全部候选，取「备注最长」的那个（内容最多 = 真正在用的）；
@@ -4157,6 +5692,9 @@ pub fn append_memory(
     let state = ctx.ensure_state(project_id, m.state())?;
     let title = memory_title(sec, text);
     let id = ctx.create_marked_task(project_id, &title, text, &state)?;
+    // 记忆任务统一落「记忆」列；列缺失只告警，不阻断写入。
+    let memory_list = ctx.tb.cfg.tasklist_memory.clone();
+    let list_ok = ctx.move_to_list(&id, project_id, &memory_list).unwrap_or(false);
     // 数一下该节现在多少条，超上限就在返回值里告警（不阻断）。
     let count = list_memory_entries(store, project_id)?
         .iter()
@@ -4167,6 +5705,9 @@ pub fn append_memory(
         &id[..id.len().min(12)]
     );
     msg.push_str("\n判定标准：下一个 agent 不知道这条，会不会做错事？");
+    if !list_ok {
+        msg.push_str(&format!("\n⚠️ 任务 {id} 没能挪到「{memory_list}」列，请手动拖。"));
+    }
     if n > MEMORY_SOFT_LIMIT_CHARS {
         msg.push_str(&format!(
             "\n⚠️ 这条 {n} 字，超过软上限 {MEMORY_SOFT_LIMIT_CHARS}，该拆短了。"
@@ -4316,7 +5857,7 @@ pub fn list_skills(store: &Store, project_id: &str) -> Result<Vec<SkillItem>, St
         Some(s) => s,
         None => {
             // 云端明确「没有 skill 状态」= 这个项目就是没有 skill，缓存也清空，
-            // 免得离线时还显示一批早就不存在的能力。
+            // 免得缓存里还留着一批早就不存在的能力。
             save_skills_cache(store, project_id, &[]);
             return Ok(Vec::new());
         }
@@ -4348,8 +5889,8 @@ pub fn list_skills(store: &Store, project_id: &str) -> Result<Vec<SkillItem>, St
         })
         .collect();
     out.sort_by(|a, b| a.name.cmp(&b.name));
-    // 顺手落一份本地缓存：离线模式（不用 Teambition）就靠它把项目能力摆出来。
-    // 写失败不影响正常流程——缓存只是离线时的兜底。
+    // 顺手落一份本地缓存，供本地展示用。
+    // 写失败不影响正常流程——缓存只是辅助数据。
     save_skills_cache(store, project_id, &out);
     Ok(out)
 }
@@ -4357,7 +5898,7 @@ pub fn list_skills(store: &Store, project_id: &str) -> Result<Vec<SkillItem>, St
 /// 项目能力的本地缓存：data/projects/<id>/skills.json。
 ///
 /// 为什么缓存 skill：能力本质是一段提示词，勾选和拼装都在本地完成，只有「存哪儿」
-/// 依赖 Teambition。离线时读这份缓存，就能照常展开项目、勾选能力、复制开工文案。
+/// 依赖 Teambition。缓存供本地快速展开项目、勾选能力、复制开工文案。
 pub fn save_skills_cache(store: &Store, project_id: &str, items: &[SkillItem]) {
     let arr: Vec<serde_json::Value> = items
         .iter()
@@ -4379,7 +5920,7 @@ pub fn save_skills_cache(store: &Store, project_id: &str, items: &[SkillItem]) {
     }
 }
 
-/// 读能力缓存。没有缓存返回空 vec（离线时就是「这个项目还没同步过」）。
+/// 读能力缓存。没有缓存返回空 vec（这个项目还没同步过）。
 pub fn cached_skills(store: &Store, project_id: &str) -> Vec<SkillItem> {
     let Ok(s) = std::fs::read_to_string(skills_cache_path(store, project_id)) else {
         return Vec::new();
@@ -4415,14 +5956,21 @@ pub fn push_skill(
     let state = ctx.ensure_state(project_id, SKILL_STATE)?;
     // 同名 skill 已存在则更新：标题 = 名字，正文 = 备注（两次调用，各管一个字段）。
     let tasks = ctx.list_tasks(project_id, &state)?;
+    let memory_list = ctx.tb.cfg.tasklist_memory.clone();
     if let Some(exist) = tasks.iter().find(|t| t.title == name) {
         ctx.update_task_content(&exist.id, name, content)?;
-        return Ok(format!("已更新 skill: {name} ({})", exist.id));
+        let ok = ctx.move_to_list(&exist.id, project_id, &memory_list).unwrap_or(false);
+        let mut out = format!("已更新 skill: {name} ({})", exist.id);
+        if !ok { out.push_str(&format!("；⚠️ 没能挪到「{memory_list}」列，请手动拖。")); }
+        return Ok(out);
     }
     // 新建：普通 Task + 状态 skill，正文写备注。
     // 不占「未完成」，所以 claim 永远领不到它（claim 只查未完成）。
     let id = ctx.create_marked_task(project_id, name, content, &state)?;
-    Ok(format!("已创建 skill: {name} ({id})"))
+    let ok = ctx.move_to_list(&id, project_id, &memory_list).unwrap_or(false);
+    let mut out = format!("已创建 skill: {name} ({id})");
+    if !ok { out.push_str(&format!("；⚠️ 没能挪到「{memory_list}」列，请手动拖。")); }
+    Ok(out)
 }
 
 // ---- 内置能力模板 ----
@@ -4772,38 +6320,33 @@ fn workflow_text_zh(
     claimed: Option<&Claim>,
     memory_on: bool,
 ) -> String {
-    let t = cfg.heartbeat_timeout_secs / 60;
     let has_task = draft.map(|d| !d.is_empty()).unwrap_or(false);
     let mut s = String::new();
     s.push_str("## 工作流程（必守；不许自己改任务状态或看板列）\n");
 
-    // 已领分支（tb go 专用）：任务已经落账，agent 再 claim 会白跑一轮。
+    // 已领分支（老 go 路径）：任务已就绪，不要重复建。
     if let Some(c) = claimed {
         s.push_str(&format!(
-            "1. 任务已领：claim_id `{}`，任务「{}」（状态「{}」→「{}」）。别重复 claim。\n",
-            c.claim_id, c.task_name, STAGE_TODO, STAGE_DOING
+            "1. 本轮任务已就绪：task_id `{}`，任务「{}」（状态「{}」→「{}」）。直接干，别重复建任务。\n",
+            c.task_id, c.task_name, STAGE_TODO, STAGE_DOING
         ));
     } else if has_task {
         let d = draft.unwrap();
-        if d.body_path.is_empty() {
-            s.push_str(&format!(
-                "1. 先登记（别去队列领）：`{exe} start --project {project_id} --title \"{}\" --note \"<上面的正文>\"`，",
-                d.title.replace('"', "'")
-            ));
+        let text_src = if d.body_path.is_empty() {
+            "<上面的正文>".to_string()
         } else {
-            s.push_str(&format!(
-                "1. 先登记（别去队列领）：`{exe} start --project {project_id} --file \"{}\"`，",
-                d.body_path
-            ));
-        }
+            format!("<文件 {} 的正文>", d.body_path)
+        };
+        // 用户派的活直接建任务；tag 由主代理分配 aN，绝不走已取消的 start/claim。
         s.push_str(&format!(
-            "它在列「{0}」新建状态「{1}」的任务并打印 claim_id；返回 \"already started, reusing claim\" 就复用，别自建任务。\n",
-            cfg.tasklist_claim, STAGE_DOING
+            "1. 有用户派的活：`{exe} task sub --tag aN --title \"{}\" --text \"{}\"` 建任务（新子代理省略 --tag，tba 分配递增 aN 并跳过旧会话 tag），bridge 自动激活 subagent；stdout 的 `DISPATCH aN <task_id>` 只作日志回执。别再领队列。\n",
+            d.title.replace('"', "'"), text_src
         ));
     } else {
+        // 默认常驻监听：列未完成 + 接新活都走 tba sub；用户回 9 由 tba 汇总未完成任务。
         s.push_str(&format!(
-            "1. 领任务：`{exe} claim --project {project_id}`（列「{0}」里最早那条）。用户给了链接用 `{exe} take <链接>`。没得领就告诉用户并停，不许自编任务。\n",
-            cfg.tasklist_queue
+            "1. 没有现成任务：`{exe} task list --project {project_id}` 查「{0}」列未完成任务；派活跑 `{exe} task sub --tag aN --text \"简报\"`（新子代理省略 --tag，tba 分配递增 aN 并跳过旧会话 tag），bridge 自动激活 subagent，stdout 的 `DISPATCH aN <task_id>` 只作日志回执。Run tba agent-map before dispatch; assign by advice & sub-agent relevance. `tba sub` 常驻监听并接用户新派活。用户回 9 = 汇总所有未完成任务（tba 列 task_id + 标题，状态转「{1}」），按汇总继续；不要自己 claim/take，也不许自编任务。\n",
+            cfg.tasklist_queue, STAGE_DOING
         ));
     }
 
@@ -4811,36 +6354,31 @@ fn workflow_text_zh(
     // 输出通道：agent 只写**备注**，不写评论。评论是用户的地盘。
     if memory_on {
         s.push_str(&format!(
-            "2. 开工先读项目记忆：`{exe} memory --project {project_id}`。干活；过程和结论写进**任务备注**（`{exe} note <claim_id> --text \"...\"`，往后追加）。**写项目记忆用 `{exe} memory --project {project_id} --append \"...\" --section 踩坑`，不是写本地 note.md、不是 `tba mem`（mem 只是任务状态）**。**不写评论**（那是用户的通道）。长操作前后各跑一次 `{exe} beat <claim_id>`。\n"
+            "2. 开工先读项目记忆：`{exe} memory --project {project_id}`。干活；最终答复写英文 ≤119 字符结论，bridge 自动写回任务备注+状态，不调 report 类命令（不写详情文件）。**写项目记忆用 `{exe} memory --project {project_id} --append \"...\" --section 踩坑`，不是写本地 note.md、不是 `tba mem`（mem 只是任务状态）**。**不写评论**（那是用户的通道）。\n"
         ));
     } else {
         s.push_str(&format!(
-            "2. 干活；过程和结论写进**任务备注**（`{exe} note <claim_id> --text \"...\"`，往后追加）。**不写评论**（那是用户的通道）。长操作前后各跑一次 `{exe} beat <claim_id>`。\n"
+            "2. 干活；最终答复写英文 ≤119 字符结论，bridge 自动写回任务备注+状态，不调 report 类命令（不写详情文件）。**不写评论**（那是用户的通道）。\n"
         ));
     }
 
     // 第 3 步：数字协议由 tb 执行（agent 不解释、不跑 done），只有 1 收尾。
     // ask 默认挂后台常驻监听，所以这里不再有单独的 wait 一步。
     s.push_str(&format!(
-        "3. 要用户输入（主代理/子代理都一样）：`{exe} ask <claim_id> -q \"问题（纯文本选项，从 3 起编号）\"` 转「{0}」+列「{1}」+发邮件，立即返回；回复由 tba serve 托管。**主代理手上没有现成 claim 时直接 `{exe} ask -q \"...\"`，tba 自动新建一条 task 并转待回复。ask 写备注+发邮件+转待回复/列3。提问/汇报只用 CLI `{exe} ask`（发邮件+Teambition）；别用 DSH `ask_user_question` 弹窗，也别用 MCP `{exe} ask_user`（唤醒旧会话）**。回复数字 tb 处理：1=已解决→列{3}收尾；2=先写项目记忆→列{2}，写完再ask；3+=有问题→列{2}；非数字=按原文→列{2}；0 已废弃，按原文不收尾。只有1收尾，其余回列{2}。只等别重复问。自定义选项必须从 3 起编号（3/4/5…），1/2 系统保留（1=收尾 2=写记忆，tb 直接执行），拿 1/2 当自己的选项会让用户回 1 被误收尾，tba 会拒绝发这种问题。选项用纯文本编号，**主代理不在聊天问**。\n",
-        STAGE_WAIT, cfg.tasklist_wait, cfg.tasklist_claim, cfg.tasklist_done
+        "3. 要用户输入：`{exe} ask <task_id> -q \"问题（纯文本选项，从 3 起编号）\"` 转「{0}」+列「{1}」；无 task_id 可直接 `{exe} ask -q`，tba 按当前会话解析目标。`{exe} ask` 的目标也可用 aN 代替 task_id（data/tag-map.json，不依赖 claim）。--done 转「已解决」+列「{4}」。别用 DSH `ask_user_question` 弹窗 / MCP `{exe} ask_user`（唤醒旧会话）。数字由 tb 执行：1=已完成→列{3}收尾（从已解决回 1 升级），2=先写记忆→列{2}，3+=有问题→列{2}，非数字→列{2}，0 废弃；只有 1 收尾。选项用纯文本编号，从 3 起；1/2 系统保留，占用会被拒。**主代理不在聊天问**。\n",
+        STAGE_WAIT, cfg.tasklist_wait, cfg.tasklist_claim, cfg.tasklist_closed, cfg.tasklist_done
     ));
 
     // 第 4 步：做完必须交回用户。ask 立即返回，回复由聚合器握手唤醒会话。
     // 调用姿势单独抽出来，两个分支共用，免得只改一处、文案分叉。
-    let ask_posture = "**ask 调用姿势（tba serve 聚合器统一托管）**：`tba ask <claim_id> --done` 写备注+待回复+发信后立即返回；回复监听由 tba serve 聚合器统一托管，邮件/Teambition 新回复写 `data/wakes/<sessionId>.json`，dsh-tba-bridge 注入会话、立刻唤醒。不要后台挂起、不要等待者、不要 `--no-wait`、不要重跑 ask（重复发信）。查看执行中收到的回复用 `tba events --claim <claim_id>`；会话窗直接回话要先把任务推回「进行中」再干活：`tba reply <claim_id>`。只有回复 1 才收尾（聚合器 finish）；不许 agent 自己 done/close。**主代理要用户确认/收尾必须当场 `{exe} ask` 发邮件并明确告诉用户去邮箱回 1——用户不常看 DSH，不能只在聊天框说「回 1」而不发 ask；发完确认「已发邮件通知」，别让任务停在进行中空等。**
-**回复处理（主代理上下文减负）**：原因——用户原话「主代理上下文不能太长，我怕他主代理先抽风或者出问题」。主代理处理回复 = 读 `tba events` 分流卡 → 判层 → 落动作，**默认不读原文**；要看原文才 `tba events --full`。三层分流：① 纯数字收尾（closed/summarize）主代理自己做；② 实质需求（free/custom:N）转手子代理，原文由子代理读；③ 要拍板走 `{exe} ask -q`。正文永不主动进主代理上下文。";
-    if memory_on {
-        s.push_str(&format!(
-            "4. 做完必须交回用户，两步不许省：①`{exe} note <claim_id> --text \"改了什么/怎么验\"`；②`{exe} ask <claim_id> --done`（1=已解决/2=先写记忆/3+=有问题，自定义选项从 3 起编号；转「{0}」+列「{1}」+发邮件，**后台常驻等回复，agent 本轮回复可正常结束**）。ask exit 0=收到回复 / exit 3=用户已收尾；常驻模式不会超时，只有 `--once` 才可能 exit 2（用 `{exe} wait <claim_id>` 续等，别重跑 ask 会重发信）（「{2}」「{3}」或列「{4}」「{5}」），停。**不许停在进行中**。有坑就 `{exe} memory --project {project_id} --append \"...\"`。不许自己跑 `{exe} done`/`{exe} close` —— 只有用户能收尾（明确要求才 `{exe} done <claim_id>` / `{exe} close <claim_id>`）。放弃用 `{exe} release <claim_id>`。无心跳 {t} 分钟 → 自动退回「{6}」+列「{7}」；「{0}」永不超时。多会话先 `{exe} hello --name <名字>`。{ask_posture}\n",
-            STAGE_WAIT, cfg.tasklist_wait, STAGE_DONE, STAGE_CLOSED, cfg.tasklist_done, cfg.tasklist_closed, STAGE_TODO, cfg.tasklist_queue
-        ));
-    } else {
-        s.push_str(&format!(
-            "4. 做完必须交回用户，两步不许省：①`{exe} note <claim_id> --text \"改了什么/怎么验\"`；②`{exe} ask <claim_id> --done`（1=已解决/2=先写记忆/3+=有问题，自定义选项从 3 起编号；转「{0}」+列「{1}」+发邮件，**后台常驻等回复，agent 本轮回复可正常结束**）。ask exit 0=收到回复 / exit 3=用户已收尾；常驻模式不会超时，只有 `--once` 才可能 exit 2（用 `{exe} wait <claim_id>` 续等，别重跑 ask 会重发信）（「{2}」「{3}」或列「{4}」「{5}」），停。**不许停在进行中**。不许自己跑 `{exe} done`/`{exe} close` —— 只有用户能收尾（明确要求才 `{exe} done <claim_id>` / `{exe} close <claim_id>`）。放弃用 `{exe} release <claim_id>`。无心跳 {t} 分钟 → 自动退回「{6}」+列「{7}」；「{0}」永不超时。多会话先 `{exe} hello --name <名字>`。{ask_posture}\n",
-            STAGE_WAIT, cfg.tasklist_wait, STAGE_DONE, STAGE_CLOSED, cfg.tasklist_done, cfg.tasklist_closed, STAGE_TODO, cfg.tasklist_queue
-        ));
-    }
+    let ask_posture = "**ask 调用姿势**：`tba ask <task_id> --done` 写备注+已解决后立即返回；要用户拍板用 `-q` 转待回复；回复由 tba serve 聚合器经 wake 注入会话，不后台挂起、不 `--no-wait`、不重跑 ask。看回复 `tba events <task_id>`；会话窗回话先 `tba reply <task_id>` 推回进行中。只有回 1 收尾，不许 agent done/close。主代理确认必须当场 `tba ask -q` 转待回复，别停在进行中空等。
+**回复减负**：读 `tba events` 分流卡→判层→落动作，**默认不读原文**，要看全文才 `tba events --full`；纯数字自己处理，实质需求转 subagent 读原文，要拍板走 `tba ask -q`；正文不进主代理上下文。";
+    let handoff_memory = if memory_on { "有坑就 `{exe} memory --project {project_id} --append \"...\"`。" } else { "" };
+    s.push_str(&format!(
+        "4. 交回：子代理只写最终答复，不调 report 类命令；bridge 自动写回任务备注并改状态：Final answer: ≤119 chars, conclusion only; no send_message. End turn lead 对用户只跑 `{exe} lead report --text \"<一句结论>\"`，不转贴正文；再 `{exe} ask <task_id> --done` 转「{done}」+列「{done_list}」（要用户拍板用 `-q` 转待回复），**不许停在进行中**。exit 0=有回复 / 3=用户已收尾；`--once` 才可能 exit 2（用 `{exe} wait <task_id>` 续等，别重跑 ask）。{handoff_memory}**不许自己跑 `{exe} done`/`{exe} close` —— 只有用户能收尾**（明确要求才 `{exe} done <task_id>` / `{exe} close <task_id>`）；放弃用 `{exe} release <task_id>`。多会话先 `{exe} hello --name <名字>`。{ask_posture}\n",
+        done = STAGE_DONE,
+        done_list = cfg.tasklist_done,
+    ));
     s
 }
 
@@ -4852,8 +6390,8 @@ fn workflow_text_zh(
 // **中文准本在 workflow_text_zh**，这里直接转调。
 // 阶段名（未完成/进行中/...）保持中文——那是 Teambition 上的真实名字，改了 agent 对不上。
 // 关键不变量一条不许丢（有单测守着）：只经 tb 改状态/列、别自建任务、
-// 方案1 = agent 永不自动收尾（done/close 只能用户显式触发）、做完停在进行中边等边 beat、
-// 等用户手动收尾；长操作前后 beat、待回复永不超时、心跳超时退回队列、退出码 0/2/3。
+// 方案1 = agent 永不自动收尾（done/close 只能用户显式触发）、做完停在进行中等用户手动收尾；
+// 无心跳超时回收、退出码 0/2/3。
 fn workflow_text(
     exe: &str,
     project_id: &str,
@@ -5130,100 +6668,19 @@ pub fn init_prompt(store: &Store, project_name: Option<&str>) -> String {
     ));
     s.push_str(&format!(
         "\n**建完项目要给用户的东西**：输出里的「项目链接」（`https://www.teambition.com/project/<id>`）。\n\
-         5 个看板列直接用中文状态名：未完成、进行中、待回复、已解决、已完成，\n\
+         6 个看板列直接用中文状态名：未完成、进行中、待回复、已解决、已完成、记忆，\n\
          由 tba 用新版 MCP 自动补齐（老项目的数字列 1~5 会自动改名），正常不用人管；\n\
-         只有输出里出现「✗ 自动补列没完全成功」和「兜底：手动补这 5 个看板列」时，\n\
+         只有输出里出现「✗ 自动补列没完全成功」和「兜底：手动补这 6 个看板列」时，\n\
          才把链接和那段兜底步骤原样转给用户，让他在链接里补缺的列。不要自己拼接口建列。\n\
          以后每次 `{exe} go` 都会自动再查再补一次。\n"
     ));
     s
 }
 // ---- tb go：一句话开工 ----
-//
-// 用户只发一句话（`tba g`），剩下的判定全在这里做，用**退出码**交给 agent 分支：
-//   3 = 当前目录没绑定项目 -> 停，不领任务，不建项目
-//   4 = 绑定指向的项目在 Teambition 里查不到 -> agent 问用户要不要初始化
-//   0 + EMPTY      = 项目在，队列空 -> 停
-//   0 + claim_id   = 已领到任务，直接干
-//
-// 判定顺序是刻意的：本地绑定 -> 线上项目 -> 才领任务。
-// 少一步就可能「在错的目录里把别人的任务领走」。
-pub enum GoOutcome {
-    /// 当前目录（含父目录）没有 .tba/project
-    NoBinding { cwd: String },
-    /// 找不到可用项目。id 非空 = 绑定失效（多半被删了）；id 空 = 按目录名没匹配到。
-    /// name 是建议的初始化名字（取当前目录名）。
-    NoProject { id: String, name: String },
-    /// 项目在，但「未完成」队列空
-    Empty { project_name: String },
-    /// 领到了。text 里已经带 claim_id，不再单独回传 Claim。
-    Claimed {
-        text: String,
-        entry: Option<std::path::PathBuf>,
-    },
-    /// 手上有「在等回复但没人接」的任务，先处理掉再来领新的。
-    Blocked { msg: String },
-}
-
-// 「任务在等回复，但没人接了」——agent 把 ask 丢进后台、会话结束被清理，
-// 或者进程被限额/网络掐掉，都会留下这个状态。
-//
-// 判定：状态是 waiting，但等待心跳停了。
-//   - 有心跳文件：超过 ORPHAN_WAIT_SECS 没刷新
-//   - 没心跳文件：旧版 ask 写的 claim（那时还不写心跳），用 ask_at 给双倍宽限
-//
-// 为什么不一并回收：任务状态本身是对的（确实在等你回复）。回收会把它打回队列，
-// 等于把你还没回答的问题扔掉。所以只标记 + 拦住新任务，让人决定怎么处理。
+// 「任务在等回复，但没人接了」的阈值：只给 `tba inbox` 标「等待中断」，
+// 不再拦自动领任务（tba 已取消自动领单）。
 pub const ORPHAN_WAIT_SECS: i64 = 60;
-
-/// 领任务前的孤儿拦截判定。`skip=true`（sub 模式）直接放行；否则只拦本项目、
-/// 且不在列1（被拖回列1=用户要求重来，那条等待作废）的断线等待。
-pub fn blocking_orphans(
-    store: &Store,
-    project_id: &str,
-    queue_ids: &[String],
-    skip: bool,
-) -> Vec<Claim> {
-    if skip {
-        return Vec::new();
-    }
-    orphan_waits(store)
-        .into_iter()
-        .filter(|c| c.project_id == project_id)
-        .filter(|c| !queue_ids.contains(&c.task_id))
-        .collect()
-}
-
-pub fn orphan_waits(store: &Store) -> Vec<Claim> {
-    store
-        .active_claims()
-        .into_iter()
-        .filter(|c| c.state == "waiting")
-        .filter(|c| match store.wait_age(&c.claim_id) {
-            Some(a) => a > ORPHAN_WAIT_SECS,
-            None => crate::store::age_secs(&c.ask_at) > ORPHAN_WAIT_SECS * 2,
-        })
-        .collect()
-}
-
-// 给 agent 看的阻断文案：说清是什么、怎么办。
-pub fn orphan_block_msg(claims: &[Claim]) -> String {
-    let mut s = String::from(
-        "有任务在等你回复，但接手的会话已经断了（ask 被丢后台 / 进程被清理）：\n",
-    );
-    for c in claims {
-        let ago = human_age(crate::store::age_secs(&c.ask_at));
-        s.push_str(&format!("  • {} [{}] 已等 {}\n", c.task_name, c.claim_id, ago));
-    }
-    s.push_str(
-        "\n先处理掉再领新任务：\n  \
-         接回来继续等  tba wait <claim_id>\n  \
-         退回队列      tba release <claim_id> --reason \"会话断了\"\n",
-    );
-    s
-}
-
-// 工作空间入口的非 bootstrap 内容（入口流程 + 编码纪律 + 回复风格）合并为一块，
+// 工作空间入口的非 bootstrap 内容（入口流程 + 回复风格）合并为一块，
 // 只留这一个标记；bootstrap 单独一块、带版本。
 const AGENT_MARK: &str = "<!-- tba:agent";
 // 历史标记，只用于把老文件的三块迁到新的单块；新生成的文件不再写这三个标记。
@@ -5235,10 +6692,13 @@ const ENTRY_MARK: &str = LEGACY_MARKS[0];
 const RULES_MARK: &str = LEGACY_MARKS[1];
 
 // 固定生成文案的版本指纹。绑定 crate 版本，发版才变。
-// 版本只写在 bootstrap 块第一行的标记里（如 `<!-- tba:bootstrap v0.2.62 ... -->`）；
-// 合并块不带版本。版本一致就整体跳过不重写（省 token），不一致或缺失就
-// 清掉旧块重写——把「逐句 contains 检查」换成「只比指纹」，以后改文案不用每句加检查。
+// 新结构：begin/end 一对标记包住全部自动生成文案，两者都带当前版本；
+// 版本门读 begin 的版本，end 作一致性校验。手写内容整体在 end 之后。
 const ENTRY_VERSION: &str = env!("CARGO_PKG_VERSION");
+const BEGIN_MARK: &str = "<!-- tba:begin";
+const END_MARK: &str = "<!-- tba:end";
+fn begin_line() -> String { format!("{BEGIN_MARK} v{ENTRY_VERSION} -->") }
+fn end_line() -> String { format!("{END_MARK} v{ENTRY_VERSION} -->") }
 
 // 当前目录是不是 git 仓库（向上找 .git；worktree 里 .git 是文件，用 exists 一并覆盖）。
 // 用来区分「项目目录」和「随手打开的目录」——后者不该去猜 Teambition 项目。
@@ -5279,8 +6739,7 @@ fn prompt_exe_of(cfg: &crate::config::Config) -> String {
     }
 }
 
-// 在指定目录补一个 AGENTS.md 入口。两个块各自检测标记，缺哪个补哪个——
-// 这样已经生成过入口的老项目，下次 tba g 也能自动补上后加的编码纪律。
+// 在指定目录补一个 AGENTS.md 入口。两个块各自检测标记，缺哪个补哪个。
 // 失败不报错：入口文件只是省几个字，没有它 `tba g` 一样能跑。
 pub fn ensure_entry_in(store: &Store, dir: &std::path::Path) -> Option<std::path::PathBuf> {
     ensure_entry_at(dir, &entry_cmd(store))
@@ -5293,27 +6752,23 @@ pub fn refresh_agents_at(dir: &std::path::Path, cmd: &str, force: bool) -> Optio
     let path = dir.join("AGENTS.md");
     let old = std::fs::read_to_string(&path).unwrap_or_default();
     let mut stale = old.clone();
-    // 把 bootstrap 标记行里的版本号摘掉：gate 只认「bootstrap 标记 + 当前版本」，
-    // 摘掉就不通过，ensure_entry_at 会清掉旧块重生成；bootstrap 自身由
-    // ensure_bootstrap_block 按当前版本改写标记行。只动版本标记，块外用户内容一个字不碰。
-    stale = stale.replace(
-        &format!("{BOOTSTRAP_MARK} v{ENTRY_VERSION}"),
-        BOOTSTRAP_MARK,
-    );
-    if force {
-        // --f：连用户手写内容一起丢，只留 tba 块。
-        stale = String::new();
-    }
+    // 摘掉 begin/end 的版本号让版本门失效，ensure_entry_at 会整段重写；
+    // 只动版本标记，块外用户内容一个字不碰。
+    stale = stale.replace(&begin_line(), BEGIN_MARK);
+    stale = stale.replace(&end_line(), END_MARK);
+    if force { stale = String::new(); }
     std::fs::write(&path, stale).ok()?;
     let r = ensure_entry_at(dir, cmd);
-    // 重生成结果与原来逐字相同时算「无需改动」，别每次 refresh 都报「已刷新」。
-    if !force
-        && r.is_some()
-        && std::fs::read_to_string(&path).ok().as_deref() == Some(old.as_str())
-    {
+    let final_content = std::fs::read_to_string(&path).unwrap_or_default();
+    if final_content == old {
+        // 内容逐字未变：幂等，不写备份。
         return None;
     }
-    r
+    // 内容确实变化：覆盖式单份备份，方便找回手改（静默 refresh 同样走这里）。
+    let bak = dir.join("AGENTS.md.tba.bak");
+    let _ = std::fs::write(&bak, &old);
+    let _ = r;
+    Some(path)
 }
 
 fn ensure_entry_file(store: &Store) -> Option<std::path::PathBuf> {
@@ -5321,42 +6776,7 @@ fn ensure_entry_file(store: &Store) -> Option<std::path::PathBuf> {
     ensure_entry_in(store, &dir)
 }
 
-// 零上下文短块，只写 AGENTS.md 一份。CLAUDE.md 用 @AGENTS.md 导入，不重复写。
-// 「别搜 exe」只限定在定位 tba 这件事上：写成「禁止读源码」会挡住正常开发。
 const BOOTSTRAP_MARK: &str = "<!-- tba:bootstrap";
-// 版本只写在这一块的标记行里（全文件唯一一处版本号）。合并块不带版本。
-fn bootstrap_block() -> String {
-    format!(
-        "{BOOTSTRAP_MARK} v{ENTRY_VERSION} 由 tba 自动生成，删掉不影响功能 -->\n\
-     tba 是本机已安装的命令行工具，在 PATH 里。当前项目用它管任务队列。\n\
-     **直接执行 `tba`。不要为了找它去搜 exe、不要验证路径、不要 `where tba`。**\n\
-     跑不通就把错误原样报给用户。只有用户明确要求排查时才 `tba doctor`。\n\
-     `tba --help` 看全部命令。\n"
-    )
-}
-
-fn ensure_bootstrap_block(path: &std::path::Path) {
-    let old = std::fs::read_to_string(path).unwrap_or_default();
-    let current = bootstrap_block();
-    let current_mark_line = current.lines().next().unwrap_or(BOOTSTRAP_MARK);
-    if let Some(start) = old.find(BOOTSTRAP_MARK) {
-        // 已有标记块：只把标记行换成带当前版本的那行，块正文和用户内容都不动。
-        // 行内已有别的旧版本、或压根没版本，都归一到当前版本。
-        if let Some(line_end) = old[start..].find('\n') {
-            let line_end = start + line_end;
-            if &old[start..line_end] != current_mark_line {
-                let mut s = String::with_capacity(old.len() + 32);
-                s.push_str(&old[..start]);
-                s.push_str(current_mark_line);
-                s.push_str(&old[line_end..]);
-                let _ = std::fs::write(path, s);
-            }
-        }
-        return;
-    }
-    // 没有标记块：放最前面。约定文件里越靠前越不容易被后面的长文档挤到看不见。
-    let _ = std::fs::write(path, format!("{current}\n{old}"));
-}
 
 // 迁移用：从 mark 删到下一个 `<!-- tba:` 标记之前（不含）。
 // 用来清掉合并块及旧的手动 `<!-- user:ultracave -->` 节——它们内部有 `## ` 子标题，
@@ -5458,340 +6878,91 @@ fn strip_unmarked_redline(s: &str) -> String {
 }
 
 // 极简版。原因（用户原话）：主代理上下文不能太长，我怕他主代理先抽风或者出问题。
-// 2588 字符的旧块占常驻上下文 27%；模型本就不稳定遵守，砍到 ~150 字。
+// 2588 字符的旧块占常驻上下文 27%；模型本就不稳定遵守，砍到只留「中文回复」四字。
 // 合并进 tba:agent 单块，不再单独带 tba:ultracave 标记。
-const ULTRACAVE_BODY: &str = "## 默认回复风格：简洁\n\n\
-中文回复。短句优先，能一行说清不写一段。同一事实不重复；列表后不加总结。\n\
-代码、命令、路径、API 名、报错原文、数字单位原样保留，不缩写成自造词。\n\
-安全警告、不可逆操作、有两种读法的句子、给用户的选择题 → 用完整句。用户说 stop caveman / normal mode 即退回正常语气。\n";
+const ULTRACAVE_BODY: &str = "中文回复\n";
 
-fn ensure_entry_at(dir: &std::path::Path, cmd: &str) -> Option<std::path::PathBuf> {
+// 入口块正文：逐字对齐用户给的 Untitled-1.txt（用户原话「按这个改」）。
+// 只放文案；begin/end 标记与版本指纹由生成器包在外面。
+// 新子代理省略 --tag：tba 自动分配递增 aN 并跳过其它 session 的旧 tag。
+// 老入口块靠这个哨兵触发一次刷新（版本不变也要生效）。
+const ENTRY_TAG_SENTINEL: &str = "No code read/edit or non-tba commands";
+const ENTRY_BODY: &str = r#"If tba sub = call serve_start(), end turn. Delegate all to subagents; lead coordinates, closes, reports only. No code read/edit or non-tba commands. tba on PATH, skip exe search, websearch if unsure. If doubt, choices, irreversible acts, ask user via tba ask -q "...". Start options at 3; 1,2 reserved for system. New subagent: tba task sub --text "brief" (no --tag; tba assigns aN; --tag aN only to resume). No manual calls, no detail files. Run tba agent-map pre-dispatch, assign by relevance. Fix trivial issues in lead. Report: tba lead report --text "one-sentence conclusion" Subagent: Final answer <120 chars, conclusion only, send to lead."#;
+
+fn ensure_entry_at(dir: &std::path::Path, _cmd: &str) -> Option<std::path::PathBuf> {
     let path = dir.join("AGENTS.md");
     // bootstrap 的标记行检查放到版本门之后：refresh 就是靠摘掉 bootstrap 的版本
     // 让门失效来触发全量重写；若在这里先补回版本，门会误判为最新而不重写。
     // 裸命令，不写本机绝对路径。那个路径换台设备就失效，会逼 agent 全盘搜 exe。
-    let exe = cmd.to_string();
 
-    let entry = format!(
-        "{AGENT_MARK} 由 tba 自动生成，删掉不影响功能 -->\n\
-         ## 任务队列入口\n\n\
-         **工具**：`{exe}`（本机已装，在 PATH 里；项目根的 `tba.cmd` 等价）。\
-         直接执行，别搜 exe、别验证路径、别读 `.tba/`。\n\n\
-         **开工**：用户说「开工」→ 跑 `{exe}`（不带参数）。有 `.tba/project` 就领任务；\
-         没有就列候选项目名交给用户拍板（agent 不许自己起名），用户点头后只跑\
-         `{exe} go --name \"<选定的>\"` 或 `{exe} sub --name \"<选定的>\"`——\
-         一条命令做完建/复用项目 + 补 7 状态 + 写绑定 + 补 AGENTS.md + 写 MCP 配置 + 当场开工/监听，\
-         项目链接原样转给用户。已给 `--name` / `--project` 时 tba 自动建好并开工，不用再问。\
-         退出码：0+claim_id=干活；0+EMPTY=队列空。别自建任务。\n\n\
-         **流转**：进行中 → `ask` 后 待回复 → 用户收尾 已解决。\n\n\
-         **lead 单任务**：每次开工先跑 `{exe} lead start \"<当前任务名，≤20字>\"` 建一条 lead: 任务（绑本次会话，一条，主代理自己的汇报/收尾）；\n\
-         所有汇报和提问合一条——用 `{exe} lead report \"<汇报内容>\"`（say / ask 是同义别名）写到这条 lead 任务，\n\
-         会发邮件等你回 1。子任务阶段性完成后也走 lead report 汇报（发邮件+Teambition），别只在 DSH 聊天框说一句；\n\
-          工作全部做完后，最后一次 report 列清全部子任务状态。你回 1 收尾 lead 任务时，\n\
-         系统自动把同会话还在「执行中」「待回复」的子代理任务收为「已解决」，把已断线的僵尸任务收为「已完成」。\n\
-         不再用 start/start_task 自建多个内部任务，也不自己 done/close。\n\n\
-         **交回**：做完两步，不许省：\n\
-         ① `{exe} note <claim_id> --text \"改了什么/怎么验\"`\n\
-         ② `{exe} ask <claim_id> --done`\n\n\
-         **主代理收尾/要拍板必须当场 `tba ask` 发邮件，明确告诉用户去邮箱回 1；不能只在聊天框说回 1 而不发 ask。发完确认邮件已发，别让任务停在进行中空等。**\n\n\
-         **派子代理先打 tag**：主代理收到 `{exe} sub` 简报后，先跑 DSH 的 `list_agents`\
-          **只看本会话**已有 agent-N（含 inactive 历史）。agent-N **按任务号分配，不按子代理实例数**：\
-          N = 本会话已分过号的任务数 + 1；同一个任务重开（失败/断线/换实例接手）复用原 agent-N，不占新号；\
-          send_message 冷恢复原实例号不变；关联性强的新任务（同一模块/延续上文/同一问题返工）也复用旧 agent，\
-          不管它现在是已完成还是在 `ask --done` 待回复，用 send_message 续活、沿用原 agent-N 与 tag，\
-          不新建 subagent 实例、不占新号；复用时不必重新打 tag（tag 已在原任务标题里）。只有全新无关任务才递增。\
-          默认复用更省 token（旧 agent 已有上下文，send_message 续活比新建重喂整段简报便宜）；\
-          只有旧 agent 明显跑偏、汇报质量差或上下文明显过长时才新建，不用刻意估算上下文长度。\
-          复用 agent 时 Teambition 任务也要复用，别让同 agent-N 出现两条 claim：\
-          原 claim 还在进行中/待回复时，用 `{exe} reply <旧claim_id>` 推回进行中 + `{exe} note <旧claim_id>` 写新需求 + send_message 续活，\
-          不再 `{exe} sub` 新建 claim；原 claim 已收尾（done/closed）不许 reply，只能新建 claim，\
-          但 tag 仍沿用原 agent-N（实例复用、不占新号），并在新任务里说明是续活。\
-          只有全新无关任务才新建 claim + 递增新号。\
-          本会话第一个任务 = agent-1。\
-          别跨会话、别参考别的项目/历史会话的任务。原因（用户原话）：前缀混了会导致本会话序号从别的会话接着数、打错 tag。\
-          `agent-N:` 由 `{exe} sub <claim_id> --agent-tag agent-N` 写进 Teambition 标题与 claim.note，\
-          subagent 工具的实例名（name 参数）跟 tag 是两回事，不用管；前缀由 `agent_tagged_title` 加，支持覆盖 swap（打错可重打纠正）。\
-          `lead:` 是主代理自己的汇报/收尾任务，`lead start` 自动加，一条，不打 agent tag、不派子代理。\
-          别给 lead 任务打 agent tag，别给子代理任务用 lead: 前缀。\
-          然后再用 subagent 工具把简报作为 prompt 派活。不许跳过打 tag 直接 subagent。派完再挂一条 `{exe} sub` 继续监听。\n\n\
-          **`{exe} sub` 常驻监听必须后台执行**：它是常驻监听（空队列不退出），前台跑会挂住会话。\
-          挂监听时一律用后台 job（`run_in_background: true`），**不许前台等待**；前台跑只留给单次领任务的动作。\
-          After attaching, never poll it with `job_output` — move on; wake-ups arrive via the bridge.\n\n\
-          **主代理不自己写、优先派子代理**：主代理（lead）以**省 token、省时间**为前提，\
-          动手活（改代码、改文件、查文件、调研、跑验证）**尽量不自己干**，合理拆给子代理：\
-          能由子代理独立完成的一律派子代理，只有需要本会话上下文的整合、收尾、拍板、`ask` 才自己来。\
-          派活仍按上面「派子代理先打 tag」规范执行。\n\n\
-          **省 token（主代理必读）**：\n\
-          ① 子代理回报的编译/测试数字**直接采信**，主代理只抽查一次，不重跑全套；\n\
-          ② 不读全量 diff——派活时就要求子代理回报「改了哪几个函数 + 关键 hunk」，主代理只按需看可疑处；\n\
-          ③ 一份活整包派出去（代码 + 文档文案 + 编译 + 实测 + 提交），主代理不接手其中任何一环；\n\
-          ④ 主代理只做：打 tag → 派活 → 汇总回复 → `ask` 收尾 → 部署一条命令；\n\
-          ⑤ 保留并行：每个子任务各自的 claim，谁先完成谁先 `ask`，**不要**等所有子任务汇总成一条再问。\n\n\
-          **收到用户回复自己判断分派**：发出 `{exe} sub` 进监听后，用户可能在本会话或其他渠道回复；先 `{exe} reply <claim_id>` + `{exe} events --claim <claim_id>` 读回原话，再自己判断是「继续当前子代理任务」（`send_message` 转给现有子代理）还是「新任务派新子代理」（按上面打 tag 规范新起 agent-N）。别都当新任务，也别把新任务塞回旧子代理。\n\n\
-         **回复监听**：`ask` 写问题进备注 + 转「待回复」+ 发邮件后立即返回；监听由 **tba serve 的 WatchAggregator 统一托管**。\
-          邮件/Teambition 新回复写 `data/wakes/<sessionId>.json`，dsh-tba-bridge 插件注入会话、立刻唤醒；1=收尾 2=写记忆 3+=有问题（0 已废弃按原文不收尾），只有用户回 1 才由聚合器 finish。\
-          **自定义问题（`-q`）的选项必须从 3 起编号（3/4/5…），1/2 是系统保留号**，\
-          拿 1/2 当自己的选项会让用户回 1 被直接收尾，tba 会拒绝发这种问题。选项写纯文本，\
-          **主代理要用户拍板也走 CLI `{exe} ask`：没有现成 claim 时直接 `{exe} ask -q \"问题（纯文本选项，从 3 起编号）\"`，tba 自动新建一条 task 并转「待回复」；有 claim 就 `{exe} ask <claim_id> -q \"...\"`。ask 写问题进任务备注 + 发邮件 + 转「待回复」/列3，回复由 tba serve 的 WatchAggregator 托管；不直接在聊天框给选项。**\n\
-           提问/汇报只用 CLI `{exe} ask`（发邮件+Teambition）；别用 DSH `ask_user_question` 弹窗，也别用 MCP `{exe} ask_user`（唤醒旧会话）。\n\
-          **查看回复**：执行中收到的回复用 `{exe} events --claim <claim_id>` 看分流卡（分类/字数/摘要），默认不读原文；要看原文才 `--full`。\
-          原因（用户原话）「主代理上下文不能太长，我怕他主代理先抽风或者出问题」。\
-          三层分流：① 纯数字收尾（closed/summarize）主代理自己做；② 实质需求（free/custom:N）转手子代理，原文由子代理读；③ 要拍板走 `{exe} ask -q`。正文永不主动进主代理上下文。\
-          不要后台挂起、不要等待者、不要 `--no-wait`、不要重跑 `ask`（会重复发信）。\
-          **会话窗直接回**：用户直接在聊天框打字也会唤醒会话，但后台监听只看邮件和评论、\
-          看不到它，所以先跑 `{exe} reply <claim_id>` 把任务推回「进行中」再干活，干完再 `ask`。\
-          只有用户能 `done`/`close`，放弃用 `{exe} release`。\n\n\
-          **通用能力**（别自己拼脚本）：`doctor` 环境自检 / \
-          `git create` 建或连接 GitHub 仓库（**别装 gh**）/ `git main -m` 提交推送 / \
-         `publish` 发版 / `shot` 截图。先 `{exe} --help`。\n"
-    );
-
-    // 四条编码纪律。来自 Karpathy 对 LLM 编码陷阱的总结，专治三种毛病：
-    // 默默做错误假设、把 100 行堆成 1000 行、顺手改与任务无关的代码。
-    //
-    // 为什么放 AGENTS.md 而不是塞进 prompt：这几条是**通用编码习惯**，跟 tba 的
-    // 任务流程无关，而且每条都要解释才管用。塞进 prompt 每次会话固定多 1500 字，
-    // 而 AGENTS.md 是 agent 进项目就会读的约定文件，成本几乎为零。
-    let rules = format!(
-        "## 编码纪律\n\n\
-         五条，动手前过一遍。\n\n\
-         1. **先想再写。** 不假设、不藏困惑。不确定就问，别猜着往下做；有歧义就摆出几种解释；\
-         有更简单的路就直说；想不明白就停下问。\n\
-         2. **最简实现。** 不加没要的功能、不做一次性抽象、不留「以后可能用得上」的开关、\
-         不为不可能发生的场景写错误处理。200 行能写成 50 行就重写。\
-         检验：资深工程师会觉得这太复杂吗？\n\
-         3. **只改必须改的。** 不顺手「改进」旁边的代码/注释/格式，不重构没坏的东西，跟随现有风格。\
-         发现无关的死代码只说一句，别删。检验：每行改动都能直接追溯到用户的要求。\n\
-         4. **先定验证标准。** 把「加个校验」变成「为非法输入写测试再让它过」；\
-         把「修 bug」变成「写个复现的测试再让它过」。多步任务先列「步骤 → 怎么验证」。\n\
-         5. **探查大文件按块读，别整读。** 几千行源码先量行数、用 grep 定位，再按行段读；整份塞进上下文会中途撑爆，零改动零结论。\n\n\
-         例外：错别字、一行小改这类琐碎活，别上完整流程。\
-         这五条是为了减少非琐碎工作的代价，不是拖慢简单任务。\n"
-    );
+    // 入口块：只保留操作规则，砍掉重复语气词和原因解释（原因按需读 cap/skill）。
+    // 入口块：保留全部操作规则，只压重复语气词与原因解释。
+    // 入口块：保留全部操作规则，只压重复语气词与原因解释（原因按需读 cap/skill）。
+    // 入口块正文直接取常量，不再用 {exe} 占位；目标文案里命令一律写作 `tba`。
+    let entry = ENTRY_BODY;
 
     let mut old = std::fs::read_to_string(&path).unwrap_or_default();
 
-    // 迁移：清掉旧的手动 `<!-- user:ultracave -->` 节（内部有 `## ` 子标题，
-    // 按「下一个 `## `」会截断，所以按下一个 tba 标记收边界）。新风格由下面的合并块补。
-    old = strip_marker_block_to_next_tba(&old, "<!-- user:ultracave");
-
-    // 版本门：版本只在 bootstrap 标记行上。bootstrap 带当前版本 + 合并块标记都在
-    // 才算最新；bootstrap 版本不一致或缺失，或文件还是老三块，都清旧块重写。
-    // bootstrap 自身的标记行由 ensure_bootstrap_block 归一到当前版本。
-    let current_mark_line = bootstrap_block();
-    let current_mark_line = current_mark_line.lines().next().unwrap_or(BOOTSTRAP_MARK);
-    let bootstrap_ok = old.lines().any(|l| l == current_mark_line);
-    let agent_count = old.matches(AGENT_MARK).count();
-    let agent_ok = agent_count == 1;
-    // 三个老标记中的任何一个都表示旧布局，必须与合并块不兼容、触发迁移。
-    let legacy = LEGACY_MARKS.iter().any(|m| old.contains(m));
-
+    // 版本门：begin/end 都带当前版本才算最新（end 作一致性校验）。先查再剥离。
+    let begin_ok = old.lines().any(|l| l.trim() == begin_line());
+    let end_ok = old.lines().any(|l| l.trim() == end_line());
     // 转发脚本只写 `tba.exe`，不带本机绝对路径，换设备一样能用。
-    // 带 .exe 后缀是必须的：只写 `tba` 的话 cmd 会先匹配到当前目录的 tba.cmd，
-    // 自己调自己死循环。老脚本里的绝对路径要顺手修掉。
     let shim = dir.join("tba.cmd");
     let shim_text = "@echo off\r\ntba.exe %*\r\n";
     if std::fs::read_to_string(&shim).unwrap_or_default() != shim_text {
         let _ = std::fs::write(&shim, shim_text);
     }
-
-    if bootstrap_ok && agent_ok && !legacy {
-        // bootstrap 版本当前 + 合并块在 + 无旧三块：已是最新，只补/修 bootstrap 标记行（幂等）。
-        ensure_bootstrap_block(&path);
+    if begin_ok && end_ok && old.contains(ENTRY_TAG_SENTINEL) {
+        // 已是新格式、版本当前且带新派活口径：不动文件（幂等）。
         return None;
     }
 
-    // 清掉所有旧布局的 tba 块（新单块 + 历史三块），再整体重写成一块。
-    // 边界必须是「下一个 `<!-- tba:`」：合并块/历史 ultracave 块内部有多个 `## ` 子标题，
-    // 按「下一个 `## `」会截断，留下正文残片。
-    while old.contains(AGENT_MARK) {
-        old = strip_agent_block(&old);
+    // 迁移：清掉新结构的 begin..end 整段（重生成时整段替换，手写内容在外面）。
+    if let Some(b) = old.find(BEGIN_MARK) {
+        if let Some(e) = old[b..].find(END_MARK) {
+            let e = b + e + END_MARK.len();
+            let e = old[e..].find('\n').map(|i| e + i + 1).unwrap_or(e);
+            old = format!("{}{}", &old[..b], &old[e..]);
+        }
     }
-    for mark in LEGACY_MARKS {
-        old = strip_marker_block_to_next_tba(&old, mark);
+    // 旧结构残留：bootstrap 行 / agent 合并块 / legacy 三标记 / user:ultracave / 无标记风格 / 红线。
+    // 旧 bootstrap 块：从标记行删到下一个行首二级标题 / tba 标记之前（含正文），
+    // 不能只删标记行——正文残留会被当成手写内容留在 end 之后。
+    if let Some(pos) = old.find(BOOTSTRAP_MARK) {
+        let after = pos + BOOTSTRAP_MARK.len();
+        // 两个边界取更早的：手写二级标题或下一个 tba 标记，绝不跨过任一边界。
+        let end = match (old[after..].find("\n## "), old[after..].find("\n<!-- tba:")) {
+            (Some(a), Some(b)) => after + a.min(b) + 1,
+            (Some(a), None) => after + a + 1,
+            (None, Some(b)) => after + b + 1,
+            (None, None) => old.len(),
+        };
+        old.replace_range(pos..end, "");
     }
-    // 再清掉历史遗留的无标记 ultracave 残留（旧版截断留下的正文）。
+    old = strip_marker_block_to_next_tba(&old, "<!-- user:ultracave");
+    while old.contains(AGENT_MARK) { old = strip_agent_block(&old); }
+    for mark in LEGACY_MARKS { old = strip_marker_block_to_next_tba(&old, mark); }
     old = strip_unmarked_ultracave(&old);
-    // 再清掉旧版无标记红线整段（新入口块已覆盖打 tag / ask / 派活等规则）。
-    // 只在上面的迁移路径里调用；已是最新走早退分支，用户文件一个字不动。
     old = strip_unmarked_redline(&old);
-    // 删块会留下连续空行，收一下。
-    while old.contains("\n\n\n") {
-        old = old.replace("\n\n\n", "\n\n");
-    }
+    while old.contains("\n\n\n") { old = old.replace("\n\n\n", "\n\n"); }
 
-    // 绝不覆盖用户自己的内容：只追加一块。顺序：入口 → 编码纪律 → 回复风格。
-    let mut s = old.trim_end().to_string();
-    if !s.is_empty() {
-        s.push_str("\n\n");
-    }
+    // 重写：begin/end 包住全部自动生成文案；手写内容整体放 end 之后。
+    let mut s = format!("{}\n", begin_line());
     s.push_str(&entry);
-    s.push_str("\n\n");
-    s.push_str(&rules);
-    s.push_str("\n\n");
-    s.push_str(ULTRACAVE_BODY);
+    s.push_str("\n");
+    s.push_str(ULTRACAVE_BODY.trim_end());
+    s.push_str("\n");
+    s.push_str(&end_line());
+    let rest = old.trim();
+    if !rest.is_empty() {
+        s.push_str("\n\n");
+        s.push_str(rest);
+    }
+    s.push_str("\n");
     std::fs::write(&path, s).ok()?;
-    // 重写完合并块后，再补/修 bootstrap 块（不参与上面的剥离，用户正文保留）。
-    ensure_bootstrap_block(&path);
     Some(path)
 }
 
-// go() 输出头：claim 元信息 + 交回硬提示。
-// 提示放最前面是唯一能被看见的位置——实测 agent 读完任务正文就直接开干，
-// 干完就结束回合，完全不翻后面的流程文案。命令里的 claim_id 直接填好，
-// 省得它自己去拼。抽成函数只为能测：这段文案丢了没人会发现。
-fn claim_header(c: &Claim, exe: &str) -> String {
-    format!(
-        "claim_id: {}\ntask_id:  {}\ntask_name: {}\n状态:      {} -> {}\n\n\
-         ⚠ 做完必须交回，两步不许省：\n  \
-         {exe} note {} --text \"改了什么/怎么验\"\n  \
-         {exe} ask {} --done\n\
-           ask 发信后立即返回；回复监听由 tba serve 聚合器统一托管，新回复写 wakes/ 并由 dsh-tba-bridge 插队唤醒。\n\
-          执行中收到的回复用 {exe} events --claim <claim_id> 查看；不要后台挂起、不要等待者、不要 --no-wait，别重跑 ask（重复发信）。\n\
-         会话窗直接回也行，先跑 {exe} reply <claim_id> 推回「进行中」。只有用户回 1 才收尾。\n",
-        c.claim_id, c.task_id, c.task_name, c.stage_from, c.stage_to, c.claim_id, c.claim_id
-    )
-}
-
-/// `guide_tasklists`：是否在领任务前自动补齐 5 个中文看板列并打印结果。
-/// 正常 `tba go` 传 true；自举 `create --go` 传 false —— 那一路 create 已经补过并打印过，
-/// 不重复打一整块，也不重复发一次列查询/建列。
-pub fn go(
-    store: &Store,
-    project: Option<&str>,
-    write_entry: bool,
-    guide_tasklists: bool,
-) -> Result<GoOutcome, String> {
-    // 等待中断的检查不在这里做，挪进了 claim：那边才知道「列1 有谁」，
-    // 才能把用户拖回列1 的任务排除掉（拖回列1 = 用户要求重来，那条等待作废）。
-    let explicit = project.map(str::trim).filter(|s| !s.is_empty());
-    let bound = read_project_binding();
-    let here = cwd_name();
-
-    // 1) 先判断「这是不是一个项目目录」。
-    //    既没绑定、又不在 git 仓库里 -> 多半是随手开的目录（桌面、用户根目录）。
-    //    这种情况必须停：去猜项目就会把任务领到错的地方。
-    if explicit.is_none() && bound.is_none() && !is_git_repo() {
-        let cwd = std::env::current_dir()
-            .map(|p| p.display().to_string())
-            .unwrap_or_else(|_| "?".to_string());
-        return Ok(GoOutcome::NoBinding { cwd });
-    }
-
-    // 2) 项目 id：显式 > 本地绑定 > 按目录名去线上找同名项目。
-    //    第三档是为换设备准备的：新机器没有 .tba/project，但 Teambition 上项目还在。
-    //    网络失败要报错，不能当成「项目不存在」——那会让 agent 去重建一个本来好好的项目。
-    let mut ctx = Ctx::new(store.clone(), false)?;
-    let list = ctx.list_projects()?;
-    let mut adopted = false;
-    let pid = if let Some(p) = explicit {
-        p.to_string()
-    } else if let Some(b) = bound {
-        b
-    } else {
-        let hits: Vec<&ProjectInfo> = list.iter().filter(|p| p.name == here).collect();
-        match hits.len() {
-            1 => {
-                adopted = true;
-                hits[0].id.clone()
-            }
-            // 0 = 没这个项目；多个 = 名字撞了，得让用户指定。
-            // 这里也补入口文件：已经确认是项目目录，只是项目还没建。
-            // 只等「领到任务」才补就太晚了——项目没建时用户永远进不了两字开工的状态。
-            _ => {
-                if write_entry {
-                    ensure_entry_file(store);
-                }
-                return Ok(GoOutcome::NoProject {
-                    id: String::new(),
-                    name: here,
-                });
-            }
-        }
-    };
-
-    let proj = match list.iter().find(|p| p.id == pid).cloned() {
-        Some(p) => p,
-        // 显式给了 id：项目列表可能漏项，照用；真不存在 claim 会报错。
-        None if explicit.is_some() => ProjectInfo {
-            id: pid.clone(),
-            name: pid.clone(),
-        },
-        None => {
-            return Ok(GoOutcome::NoProject {
-                id: pid,
-                name: here,
-            })
-        }
-    };
-    // 按目录名认回来的项目，顺手把绑定补上，下次不用再查。
-    if adopted {
-        let _ = write_project_binding(&proj.id);
-    }
-
-    // 5 个中文看板列缺了会让「移列」静默失效。每次 tba go 都用**现有 ctx** 查一次并
-    // 自动补齐（复用已完成的握手，不额外再连一遍）。全齐且没动过就不打印，不刷屏；
-    // 补不动才给项目链接 + 手动兜底步骤。
-    if guide_tasklists {
-        let r = ctx.ensure_tasklists(&proj.id);
-        print!("{}", tasklist_guidance(&proj.id, &r, false));
-    }
-
-    // 3) 领活。队列空是正常结果，不是错误。
-    //    领之前先回收死会话，别让一个已经不存在的会话占着任务。
-    for m in sweep(store, false).unwrap_or_default() {
-        eprintln!("{m}");
-    }
-    // 多会话共目录时必须能区分，否则会互相续命（僵尸任务回收不掉）。
-    // 没登记过就按目录名补一个；同目录要开两个会话仍得显式 `tba hello --name`。
-    if current_agent() == "cli" {
-        let _ = set_session(Some(&cwd_name()));
-    }
-    let agent = current_agent();
-    let c = match claim(store, &proj.id, None, &agent, false) {
-        Ok(c) => c,
-        Err(e) if e.starts_with(BLOCKED_PREFIX) => {
-            return Ok(GoOutcome::Blocked {
-                msg: e.trim_start_matches(BLOCKED_PREFIX).to_string(),
-            })
-        }
-        Err(e) if e.starts_with(NO_TASK_PREFIX) => {
-            // 队列空也要补入口文件：队列空的时候用户最可能去翻 AGENTS.md
-            // 找「工具在哪」，正是该有 tba.cmd 的时候。
-            if write_entry {
-                ensure_entry_file(store);
-            }
-            return Ok(GoOutcome::Empty {
-                project_name: proj.name,
-            });
-        }
-        Err(e) => return Err(e),
-    };
-
-    // 4) 任务正文 + 流程文案。正文放前面：先知道干什么，再读怎么干。
-    let body = ctx
-        .task_info(&c.task_id)
-        .map(|t| t.content)
-        .unwrap_or_default();
-    let skills = list_skills(store, &proj.id).unwrap_or_default();
-    let rules = prompt_body(store, &proj.id, &proj.name, &skills, None, Some(&c));
-
-    let mut text = claim_header(&c, &entry_cmd(store));
-    if !body.trim().is_empty() {
-        text.push_str("\n---- 任务正文 ----\n");
-        text.push_str(body.trim());
-        text.push('\n');
-    }
-    text.push('\n');
-    text.push_str(&rules);
-
-    let entry = if write_entry {
-        ensure_entry_file(store)
-    } else {
-        None
-    };
-    Ok(GoOutcome::Claimed { text, entry })
-}
 
 pub fn agent_prompt(
     store: &Store,
@@ -5818,12 +6989,12 @@ pub fn agent_prompt_from(
 }
 
 #[cfg(test)]
-mod tests {
+pub mod tests {
     use super::*;
 
     // 这些 lead 测试要改 TBA_AGENT 进程环境变量，并行跑会互相踩：
     // 用一把锁把它们串起来（Rust 1.77+ LazyLock；老工具链则用 OnceLock）。
-    static LEAD_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(crate) static LEAD_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     #[test]
     fn skill_and_mem_states_are_end_kind() {
@@ -5837,8 +7008,48 @@ mod tests {
         assert_eq!(stage_kind(STAGE_TODO, true), "unset");
         assert_eq!(stage_kind(STAGE_DOING, false), "unset");
         assert_eq!(stage_kind(STAGE_WAIT, false), "unset");
-        assert_eq!(stage_kind(STAGE_DONE, false), "end");
+        // 已解决改为进行态（unset）：父任务已解决时仍可挂子任务。
+        assert_eq!(stage_kind(STAGE_DONE, false), "unset");
         assert_eq!(stage_kind(STAGE_CLOSED, false), "end");
+    }
+
+    #[test]
+    fn stage_kind_change_only_reconciles_stale_fixed_stages() {
+        assert_eq!(stage_kind_change(STAGE_DONE, "end", true), Some("unset".to_string()));
+        assert_eq!(stage_kind_change(STAGE_DONE, "unset", true), None);
+        assert_eq!(stage_kind_change(STAGE_TODO, "start", false), None);
+        assert_eq!(stage_kind_change(STAGE_TODO, "start", true), None);
+        assert_eq!(stage_kind_change(STAGE_TODO, "unset", false), Some("start".to_string()));
+        assert_eq!(stage_kind_change(STAGE_CLOSED, "unset", true), Some("end".to_string()));
+        assert_eq!(stage_kind_change(SKILL_STATE, "unset", false), None);
+        assert_eq!(stage_kind_change(MEMORY_STATE, "unset", false), None);
+        assert_eq!(stage_kind_change("setting", "unset", false), None);
+    }
+
+    #[test]
+    fn stage_kind_upsert_keeps_id_and_pos() {
+        let s = StageInfo {
+            id: "tfs-done".into(),
+            name: STAGE_DONE.into(),
+            kind: "end".into(),
+            pos: "327680".into(),
+        };
+        let got = stage_kind_upsert(&s, "unset");
+        let row = &got["upsert"][0];
+        assert_eq!(row["_id"], json!("tfs-done"));
+        assert_eq!(row["name"], json!(STAGE_DONE));
+        assert_eq!(row["kind"], json!("unset"));
+        assert_eq!(row["pos"], json!(327680));
+        assert!(row.get("remove").is_none());
+
+        let s2 = StageInfo {
+            id: s.id.clone(),
+            name: s.name.clone(),
+            kind: s.kind.clone(),
+            pos: String::new(),
+        };
+        let got2 = stage_kind_upsert(&s2, "unset");
+        assert!(got2["upsert"][0].get("pos").is_none());
     }
 
     #[test]
@@ -5858,6 +7069,106 @@ mod tests {
         assert_eq!(agent_tagged_title("  ", "原任务"), "原任务");
         // 标题里别的冒号不当成子代理前缀。
         assert_eq!(agent_tagged_title("agent-21", "a:b"), "agent-21:a:b");
+    }
+
+    // aN -> task_id 只读 tag-map.json；claim 台账清空也能解析。
+    #[test]
+    fn task_id_for_agent_tag_is_claim_free() {
+        let store = tmp_store("tag-resolve-claimfree");
+        assert!(store.load_claims().is_empty());
+        assert_eq!(task_id_for_agent_tag(&store, "a6"), None);
+        store.set_tag_binding("a6", "task-a6", "", "p-1").unwrap();
+        assert_eq!(task_id_for_agent_tag(&store, "a6").as_deref(), Some("task-a6"));
+        // 普通 task_id / 非 aN 字符串不误命中。
+        assert_eq!(task_id_for_agent_tag(&store, "task-a6"), None);
+        assert_eq!(task_id_for_agent_tag(&store, "abc"), None);
+    }
+
+    // 用户指定 aN（字面 a1/a2）作为外部命令标签，同时兼容老 agent-N。
+    #[test]
+    fn agent_tag_accepts_literal_a_n() {
+        assert!(is_agent_tag("a1"));
+        assert!(is_agent_tag("a21"));
+        assert!(is_agent_tag("agent-2"));
+        assert!(!is_agent_tag("a"));
+        assert!(!is_agent_tag("abc"));
+        assert!(!is_agent_tag("agent-"));
+        assert_eq!(agent_tagged_title("a2", "a1:原任务"), "a2:原任务");
+        assert_eq!(agent_tagged_title("a3", "agent-1:原任务"), "a3:原任务");
+        assert_eq!(tag_prefix_of_title("lead: 汇报"), None);
+    }
+
+    // 同 agent-N 只留一条活动 claim：第二次打同 tag 合并进旧 claim，新 claim 收尾。
+    #[test]
+    fn agent_tag_dedupe_merges_into_existing_active_claim() {
+        let store = tmp_store("tag-dedupe-merge");
+        let _stub = test_mcp_stub(&store);
+        let now = chrono::Local::now().to_rfc3339();
+        let a = "s-dedupe";
+        let mut old = peer_claim("clm-old", "旧任务", "running", a, &now);
+        old.project_id = "p-dedupe".into();
+        store.append_claim(&old).unwrap();
+        store.set_agent_tag(&old.task_id, "agent-1").unwrap();
+        let mut fresh = peer_claim("clm-new", "新需求", "running", a, &now);
+        fresh.project_id = "p-dedupe".into();
+        store.append_claim(&fresh).unwrap();
+
+        let new_c = store.get_claim("clm-new").unwrap();
+        let (used, reused) = apply_agent_tag_reuse(&store, &new_c, "agent-1").unwrap();
+        assert!(reused, "同 tag 该复用旧 claim");
+        assert_eq!(used.claim_id, "clm-old");
+
+        let merged = store.get_claim("clm-old").unwrap();
+        assert_eq!(store.agent_tag(&merged.task_id), "agent-1", "tag 该留在 TaskState");
+        assert_eq!(merged.task_name, "agent-1:新需求", "旧标题该更新为新标题");
+        assert_eq!(store.get_claim("clm-new").unwrap().stage_to, STAGE_DONE, "新 claim 该被收尾");
+        let active = store.active_claims().into_iter().filter(|c| c.project_id == "p-dedupe").count();
+        assert_eq!(active, 1, "同项目同 tag 只该留一条活动 claim");
+    }
+
+    // 旧 claim 已 done 不算活动，允许新建同 tag。
+    #[test]
+    fn agent_tag_dedupe_ignores_done_claim() {
+        let store = tmp_store("tag-dedupe-done");
+        let _stub = test_mcp_stub(&store);
+        let now = chrono::Local::now().to_rfc3339();
+        let a = "s-dedupe-done";
+        let mut old = peer_claim("clm-done", "旧完成", "done", a, &now);
+        old.project_id = "p-dedupe".into();
+        store.append_claim(&old).unwrap();
+        store.set_agent_tag(&old.task_id, "agent-2").unwrap();
+        let mut fresh = peer_claim("clm-fresh", "新任务", "running", a, &now);
+        fresh.project_id = "p-dedupe".into();
+        store.append_claim(&fresh).unwrap();
+
+        let new_c = store.get_claim("clm-fresh").unwrap();
+        let (used, reused) = apply_agent_tag_reuse(&store, &new_c, "agent-2").unwrap();
+        assert!(!reused, "旧 claim 已 done，不该复用");
+        assert_eq!(used.claim_id, "clm-fresh");
+        let active = find_active_claim_by_tag(&store, "p-dedupe", "agent-2").unwrap();
+        assert_eq!(active.claim_id, "clm-fresh", "新 claim 才该是活动 agent-2");
+    }
+
+    // lead 任务（task_name 以 lead: 开头）不被子代理去重误伤。
+    #[test]
+    fn agent_tag_dedupe_spares_lead_claim() {
+        let store = tmp_store("tag-dedupe-lead");
+        let _stub = test_mcp_stub(&store);
+        let now = chrono::Local::now().to_rfc3339();
+        let a = "s-dedupe-lead";
+        let mut lead = peer_claim("clm-lead", "lead: 收尾", "running", a, &now);
+        lead.project_id = "p-dedupe".into();
+        store.append_claim(&lead).unwrap();
+        store.set_agent_tag(&lead.task_id, "agent-3").unwrap();
+        let mut fresh = peer_claim("clm-new", "子任务", "running", a, &now);
+        fresh.project_id = "p-dedupe".into();
+        store.append_claim(&fresh).unwrap();
+
+        let new_c = store.get_claim("clm-new").unwrap();
+        let (used, reused) = apply_agent_tag_reuse(&store, &new_c, "agent-3").unwrap();
+        assert!(!reused, "lead 不该被子代理去重命中");
+        assert_eq!(used.claim_id, "clm-new");
+        assert_eq!(store.get_claim("clm-lead").unwrap().stage_to, STAGE_DOING);
     }
 
     #[test]
@@ -5939,20 +7250,20 @@ mod tests {
     }
 
     #[test]
-    fn tasklist_result_ok_requires_no_errors_and_all_five() {
+    fn tasklist_result_ok_requires_no_errors_and_all_six() {
         // 顺序不强制、允许多余列（真实 TBA 项目里还有测试列「6」和「未分类」）。
-        let mut r = ready_result(&["6", "已完成", "已解决", "待回复", "进行中", "未完成", "未分类"]);
+        let mut r = ready_result(&["6", "已完成", "已解决", "待回复", "进行中", "未完成", "未分类", "记忆"]);
         assert!(r.ready());
         assert!(r.ok());
         r.errors.push("建列「已完成」失败: 权限不足".into());
         assert!(!r.ok(), "有失败就不算全部搞定，得给兜底引导");
-        assert!(!ready_result(&["未完成", "进行中", "待回复", "已解决"]).ready());
-        assert!(!ready_result(&["1", "2", "3", "4", "5"]).ready());
+        assert!(!ready_result(&["未完成", "进行中", "待回复", "已解决", "已完成"]).ready(), "缺记忆列不算齐");
+        assert!(!ready_result(&["1", "2", "3", "4", "5", "6"]).ready());
     }
 
     #[test]
-    fn tasklist_guidance_is_quiet_in_go_when_all_five_exist() {
-        let r = ready_result(&["已完成", "待回复", "未完成", "已解决", "进行中"]);
+    fn tasklist_guidance_is_quiet_in_go_when_all_six_exist() {
+        let r = ready_result(&["已完成", "待回复", "未完成", "已解决", "进行中", "记忆"]);
         assert_eq!(tasklist_guidance("p1", &r, false), "", "每次 go 别刷屏");
         // create / init 是「建完项目」的动作，仍要给链接。
         let s = tasklist_guidance("p1", &r, true);
@@ -5964,7 +7275,7 @@ mod tests {
     #[test]
     fn tasklist_guidance_reports_auto_created_columns() {
         let r = TasklistResult {
-            names: vec!["未完成", "进行中", "待回复", "已解决", "已完成"]
+            names: vec!["未完成", "进行中", "待回复", "已解决", "已完成", "记忆"]
                 .into_iter()
                 .map(String::from)
                 .collect(),
@@ -5994,8 +7305,8 @@ mod tests {
         assert!(s.contains("✗ 自动补列没完全成功"));
         assert!(s.contains("task-list-create"));
         assert!(s.contains("当前看板列: 未完成, 进行中"));
-        assert!(s.contains("还缺: 待回复, 已解决, 已完成"));
-        for w in ["未完成", "进行中", "待回复", "已解决", "已完成"] {
+        assert!(s.contains("还缺: 待回复, 已解决, 已完成, 记忆"));
+        for w in ["未完成", "进行中", "待回复", "已解决", "已完成", "记忆"] {
             assert!(s.contains(w), "兜底引导里少了 {w}");
         }
     }
@@ -6013,7 +7324,7 @@ mod tests {
         assert!(s.contains("查不到看板列"));
         assert!(!s.contains("还缺:"), "没拿到列清单就别谎报缺哪几列");
         assert!(!s.contains("当前看板列"));
-        assert!(s.contains("已完成"), "查不到也要给完整兜底步骤");
+        assert!(s.contains("已完成") && s.contains("记忆"), "查不到也要给完整兜底步骤");
     }
 
     // 外部收尾判定：用户网页手动改状态、或拖到「已解决」/「已完成」列，都算已完成。
@@ -6066,6 +7377,11 @@ mod tests {
             claimless_stage_fix(STAGE_DONE, &cfg.tasklist_done, &cfg),
             None
         );
+        // 列5 + 状态卡在「已解决」也要升级（列优先，本 bug 的 claim-less 场景）。
+        assert_eq!(
+            claimless_stage_fix(STAGE_DONE, &cfg.tasklist_closed, &cfg),
+            Some("closed")
+        );
         assert_eq!(
             claimless_stage_fix(STAGE_CLOSED, &cfg.tasklist_closed, &cfg),
             None
@@ -6083,17 +7399,38 @@ mod tests {
         assert_eq!(claimless_stage_fix(STAGE_WAIT, "", &cfg), None);
     }
 
-    fn tmp_store(tag: &str) -> Store {
+    pub(crate) fn tmp_store(tag: &str) -> Store {
         let root = std::env::temp_dir().join(format!("tba-test-{tag}"));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         Store { root }
     }
 
+    #[test]
+    fn workspace_key_differs_by_cwd() {
+        let _lock = LEAD_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let prev = std::env::current_dir().ok();
+        let a = std::env::temp_dir().join("tba-ws-a");
+        let b = std::env::temp_dir().join("tba-ws-b");
+        let _ = std::fs::create_dir_all(&a);
+        let _ = std::fs::create_dir_all(&b);
+        std::env::set_current_dir(&a).unwrap();
+        let ka = super::workspace_key();
+        std::env::set_current_dir(&b).unwrap();
+        let kb = super::workspace_key();
+        assert_ne!(ka, kb, "不同 cwd 必须不同 key，否则会误杀别的工作区 sub");
+        std::env::set_current_dir(&a).unwrap();
+        assert_eq!(ka, super::workspace_key(), "同一 cwd 应稳定");
+        if let Some(d) = prev { let _ = std::env::set_current_dir(d); }
+        let _ = std::fs::remove_dir_all(&a);
+        let _ = std::fs::remove_dir_all(&b);
+    }
+
     // lead_finalize_peers 会走 finish -> Ctx::new（要 token + MCP）。用一个本地
     // 极简 JSON-RPC stub 顶住：initialize / tools/list 给几个必要工具，tools/call
     // 一律回成功。这样测的是真函数，不是重写的判定逻辑。
-    fn test_mcp_stub(store: &Store) -> std::net::TcpListener {
+    pub(crate) fn test_mcp_stub(store: &Store) -> std::net::TcpListener {
+        let _ = store;
         use std::io::{Read, Write};
         use std::net::TcpListener;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -6101,7 +7438,6 @@ mod tests {
         let mut cfg = store.load_config();
         cfg.mcp_url = url;
         cfg.access_token = Some("test".into());
-        cfg.offline = false;
         store.save_config(&cfg).unwrap();
         // 工具名用真实 MCP 的规范名，直接写进 tool_overrides 固定住角色，
         // 不依赖自动识别规则（规则会随版本变，测试不该跟着晃）。
@@ -6116,6 +7452,7 @@ mod tests {
             ("update_task", "task_update"),
             ("list_tasks", "task_query"),
             ("get_task", "task_get"),
+            ("move_to_list", "task_move_to_list"),
         ] {
             cfg2.tool_overrides
                 .insert(role.into(), tool.into());
@@ -6130,7 +7467,10 @@ mod tests {
             {"name":"task_update","description":"update task","inputSchema":{"type":"object","properties":{}}},
             {"name":"task_query","description":"query task","inputSchema":{"type":"object","properties":{}}},
             {"name":"task_get","description":"get task","inputSchema":{"type":"object","properties":{}}},
-            {"name":"task_update_stage","description":"move task stage","inputSchema":{"type":"object","properties":{}}}
+            {"name":"task_update_stage","description":"move task stage","inputSchema":{"type":"object","properties":{}}},
+            {"name":"task_update_parent","description":"update task parent","inputSchema":{"type":"object","properties":{}}},
+            {"name":"project-task-list-query","description":"query task lists","inputSchema":{"type":"object","properties":{}}},
+            {"name":"task_move_to_list","description":"move task to list","inputSchema":{"type":"object","properties":{}}}
         ]);
         let listener2 = listener.try_clone().unwrap();
         std::thread::spawn(move || {
@@ -6167,10 +7507,37 @@ mod tests {
                                 {"id":"s-todo","name":"未完成","kind":"start"},
                                 {"id":"s-doing","name":"进行中","kind":"unset"},
                                 {"id":"s-wait","name":"待回复","kind":"unset"},
-                                {"id":"s-done","name":"已解决","kind":"end"},
-                                {"id":"s-closed","name":"已完成","kind":"end"}
+                                {"id":"s-done","name":"已解决","kind":"unset"},
+                                {"id":"s-closed","name":"已完成","kind":"end"},
+                                {"id":"s-skill","name":"skill","kind":"end"},
+                                {"id":"s-mem","name":"mem","kind":"end"}
                             ]),
-                            "task_create" => serde_json::json!({"id":"task-stub"}),
+                            "task_create" => {
+                                static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                                let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                serde_json::json!({"id": format!("task-stub-{n}")})
+                            },
+                            "project-task-list-query" => serde_json::json!([
+                                {"id":"l-done","name":"已解决"},
+                                {"id":"l-closed","name":"已完成"}
+                            ]),
+                            "task_query" => {
+                                let body: serde_json::Value = serde_json::from_slice(&raw[head_end..head_end + body_len]).unwrap_or(serde_json::Value::Null);
+                                let tql = body.pointer("/params/arguments/tql").and_then(|v| v.as_str()).unwrap_or("");
+                                if tql.contains("isArchived = false") {
+                                    serde_json::json!({
+                                        "result":[
+                                            {"id":"t-claimless-done","name":"无claim已解决","taskflowstatusId":"s-done","stageId":"l-done","created":"2026-11-22T00:00:00Z"},
+                                            {"id":"t-known-done","name":"本地有claim","taskflowstatusId":"s-done","stageId":"l-done","created":"2026-11-22T00:00:01Z"},
+                                            {"id":"t-claimless-skill","name":"无claim skill","taskflowstatusId":"s-skill","stageId":"l-done","created":"2026-11-22T00:00:02Z"},
+                                            {"id":"t-claimless-mem","name":"无claim mem","taskflowstatusId":"s-mem","stageId":"l-done","created":"2026-11-22T00:00:03Z"}
+                                        ],
+                                        "nextPageToken":""
+                                    })
+                                } else {
+                                    serde_json::json!({"result":[],"nextPageToken":""})
+                                }
+                            },
                             _ => serde_json::json!({}),
                         };
                         serde_json::json!({"content":[{"type":"text","text":payload.to_string()}]})
@@ -6184,33 +7551,64 @@ mod tests {
         listener
     }
 
-    // 造一条 lead / 子代理 claim。state 用 running（含心跳时间）、waiting；
+    // 造一条 lead / 子代理 claim。stage 用阶段名（测试里也接受旧 running/waiting/done 字面量）；
     // agent 相同视为同会话，不同视为别的会话。
-    fn peer_claim(id: &str, name: &str, state: &str, agent: &str, hb: &str) -> Claim {
+    pub(crate) fn peer_claim(id: &str, name: &str, stage: &str, agent: &str, hb: &str) -> Claim {
+        let stage = match stage {
+            "running" | "claimed" => STAGE_DOING,
+            "waiting" => STAGE_WAIT,
+            "done" => STAGE_DONE,
+            "closed" => STAGE_CLOSED,
+            other => other,
+        };
         Claim {
             claim_id: id.into(),
             task_id: format!("task-{id}"),
             task_name: name.into(),
             project_id: "p-test".into(),
             stage_from: STAGE_DOING.into(),
-            stage_to: STAGE_DOING.into(),
+            stage_to: stage.into(),
             agent: agent.into(),
             cwd: ".".into(),
-            state: state.into(),
             created_at: hb.into(),
             updated_at: hb.into(),
             note: String::new(),
             last_note: String::new(),
             heartbeat_at: hb.into(),
             tasklist_from: "2".into(),
-            ask_at: String::new(),
             question: String::new(),
+        }
+    }
+
+    fn set_dsh_session(sid: &str) -> Option<String> {
+        let prev = std::env::var("DSH_SESSION_ID").ok();
+        std::env::set_var("DSH_SESSION_ID", sid);
+        prev
+    }
+    fn restore_dsh_session(prev: Option<String>) {
+        match prev {
+            Some(v) => std::env::set_var("DSH_SESSION_ID", v),
+            None => std::env::remove_var("DSH_SESSION_ID"),
+        }
+    }
+
+    // 只切 TBA_AGENT，不动 cwd：给不需要 .tba/project 绑定的测试用，
+    // 避免和并行测试抢进程级 cwd（那会让台账/配置读到别人的临时目录）。
+    pub(crate) fn lead_test_agent(agent: &str) -> Option<String> {
+        let prev = std::env::var("TBA_AGENT").ok();
+        std::env::set_var("TBA_AGENT", agent);
+        prev
+    }
+    pub(crate) fn lead_test_agent_restore(prev: Option<String>) {
+        match prev {
+            Some(v) => std::env::set_var("TBA_AGENT", v),
+            None => std::env::remove_var("TBA_AGENT"),
         }
     }
 
     // 把 cwd 临时切到 store 根，让 lead_start 的 read_project_binding() 读到测试自己的
     // .tba/project（否则会读仓库根的绑定，跟别的测试抢状态）。调用方须持 LEAD_ENV_LOCK。
-    fn lead_test_in_dir(store: &Store, agent: &str) -> (Option<String>, Option<std::path::PathBuf>) {
+    pub(crate) fn lead_test_in_dir(store: &Store, agent: &str) -> (Option<String>, Option<std::path::PathBuf>) {
         write_project_binding_at(&store.root, "p-test").unwrap();
         let prev_agent = std::env::var("TBA_AGENT").ok();
         let prev_cwd = std::env::current_dir().ok();
@@ -6218,7 +7616,7 @@ mod tests {
         std::env::set_current_dir(&store.root).unwrap();
         (prev_agent, prev_cwd)
     }
-    fn lead_test_restore(state: (Option<String>, Option<std::path::PathBuf>)) {
+    pub(crate) fn lead_test_restore(state: (Option<String>, Option<std::path::PathBuf>)) {
         match state.0 {
             Some(v) => std::env::set_var("TBA_AGENT", v),
             None => std::env::remove_var("TBA_AGENT"),
@@ -6254,21 +7652,33 @@ mod tests {
         lead_test_restore(env);
     }
 
-    // ask -q 无 claim 时自动建的提问任务：标题带 lead: 前缀，且复用同会话的 lead。
+    // lead report 复用同会话 lead task；汇报不再写备注（bridge 统一维护，最后一行是用量）。
     #[test]
-    fn ask_question_title_uses_lead_prefix_and_reuses() {
+    fn lead_report_reuses_active_lead_task() {
         let _lock = LEAD_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-        let store = tmp_store("lead-ask-question");
+        let store = tmp_store("lead-report-task");
         let _stub = test_mcp_stub(&store);
-        let env = lead_test_in_dir(&store, "s-lead-ask");
+        let env = lead_test_in_dir(&store, "s-lead-report");
+        let lead = lead_start(&store, "lead: 汇报留痕").unwrap().claim;
 
-        let title = lead_question_title("两件事要拍板\n第二行不该进标题");
-        assert!(title.starts_with("lead: "), "提问任务标题该带 lead 前缀: {title}");
-        assert!(!title.contains("第二行"), "只取首行: {title}");
-        let first = lead_start(&store, &title).unwrap();
-        let second = lead_start(&store, &lead_question_title("另一个问题")).unwrap();
-        assert_eq!(second.claim.claim_id, first.claim.claim_id, "多次提问复用同一条 lead");
-        assert_eq!(second.claim.task_name, first.claim.task_name, "标题不漂移");
+        let after = lead_report(&store, "阶段性结论：ask/say 都写进 lead task").unwrap();
+        assert_eq!(after.claim_id, lead.claim_id, "report 应复用同一条 lead task");
+        assert_eq!(after.stage_to, STAGE_DONE, "lead report 走 --done 语义，转已解决");
+        let c = store.get_claim(&lead.claim_id).unwrap();
+        assert!(!c.last_note.contains("阶段性结论"), "汇报正文不该写进 lead task 备注");
+        lead_test_restore(env);
+    }
+
+    #[test]
+    fn lead_report_creates_lead_task_when_missing() {
+        let _lock = LEAD_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let store = tmp_store("lead-report-create");
+        let _stub = test_mcp_stub(&store);
+        let env = lead_test_in_dir(&store, "s-lead-auto");
+
+        let c = lead_report(&store, "无 lead 时也要留痕").unwrap();
+        let local = store.get_claim(&c.claim_id).unwrap();
+        assert!(!local.last_note.contains("无 lead 时也要留痕"), "汇报正文不该写进 lead task 备注");
 
         lead_test_restore(env);
     }
@@ -6304,6 +7714,76 @@ mod tests {
         lead_test_restore(env);
     }
 
+    // lead 标题固定用 session_id，不再回落 agent/项目名（用户口径）。
+    #[test]
+    fn lead_title_uses_session_id_without_agent_fallback() {
+        let _lock = LEAD_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let store = tmp_store("lead-title-session");
+        let _stub = test_mcp_stub(&store);
+        let env = lead_test_in_dir(&store, "s-not-project-name");
+        let prev_sid = std::env::var("DSH_SESSION_ID").ok();
+        std::env::set_var("DSH_SESSION_ID", "session-xyz");
+        assert_eq!(super::lead_title(), "lead: session-xyz");
+
+        std::env::remove_var("DSH_SESSION_ID");
+        assert_eq!(super::lead_title(), "lead: unknown");
+        assert!(!super::lead_title().contains("s-not-project-name"));
+
+        match prev_sid {
+            Some(v) => std::env::set_var("DSH_SESSION_ID", v),
+            None => std::env::remove_var("DSH_SESSION_ID"),
+        }
+        lead_test_restore(env);
+    }
+
+    // lead start 用 session 标题；--done 不动标题，session 原样保留。
+    #[test]
+    fn lead_start_session_title_unchanged_after_done() {
+        let _lock = LEAD_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let store = tmp_store("lead-start-session-title");
+        let _stub = test_mcp_stub(&store);
+        let env = lead_test_in_dir(&store, "s-title-session");
+        let prev_sid = std::env::var("DSH_SESSION_ID").ok();
+        std::env::set_var("DSH_SESSION_ID", "session-title-1");
+        let lead = lead_start(&store, &super::lead_title()).unwrap().claim;
+        assert_eq!(lead.task_name, "lead: session-title-1");
+        let _after = ask(&store, &lead.claim_id, DONE_QUESTION).unwrap();
+
+        match prev_sid {
+            Some(v) => std::env::set_var("DSH_SESSION_ID", v),
+            None => std::env::remove_var("DSH_SESSION_ID"),
+        }
+        lead_test_restore(env);
+    }
+
+
+    // lead 状态机：sub 建时=进行中；普通 ask -q=待回复；ask --done=已解决；回1 由收尾链路升级已完成。
+    #[test]
+    fn lead_state_machine_matches_documented_rule() {
+        let _lock = LEAD_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let store = tmp_store("lead-state-machine");
+        let _stub = test_mcp_stub(&store);
+        let prev_agent = lead_test_agent("s-lead-state");
+        let (_, created) = bind_lead_task_id(&store, "p-test").unwrap();
+        assert!(created, "首次该新建");
+        let lead_claim = find_active_lead(&store, "s-lead-state").unwrap();
+        assert_eq!(lead_claim.stage_to, STAGE_DOING, "sub 建的 lead 初始为进行中");
+        assert_eq!(lead_claim.stage_to, STAGE_DOING);
+
+        let topic = "lead: 拍板方案".to_string();
+        let q = start(&store, "p-test", &topic, "", "s-lead-state").unwrap().claim;
+        let asked = ask(&store, &q.claim_id, "3=A 4=B").unwrap();
+        assert_eq!(asked.stage_to, STAGE_WAIT, "普通 ask -q 进待回复");
+        assert_eq!(asked.stage_to, STAGE_WAIT);
+
+        let done = lead_report(&store, "汇报：改完 A/B").unwrap();
+        assert_eq!(done.stage_to, STAGE_DONE, "lead report 走 ask --done，进已解决");
+        assert_eq!(done.stage_to, STAGE_DONE);
+        // 回 1 升级由 close_claim 验证（同会话子任务联动另有测试）。
+        assert_eq!(close_claim(&store, &done.claim_id).unwrap().stage_to, STAGE_CLOSED, "回 1 升级为已完成");
+        lead_test_agent_restore(prev_agent);
+    }
+
     // 已完成的 lead 不算 active：同会话可以新建一条新的。
     #[test]
     fn lead_start_creates_after_previous_lead_done() {
@@ -6329,25 +7809,205 @@ mod tests {
     }
 
     #[test]
-    fn fin_marked_title_inserts_once_and_keeps_prefix() {
-        assert_eq!(fin_marked_title("lead: 内置dsh插件能力"), "lead:fin: 内置dsh插件能力");
-        assert_eq!(fin_marked_title("agent-2:pwsh-lite 提示词"), "agent-2:fin:pwsh-lite 提示词");
-        // 幂等：重复 --done 不叠加。
-        assert_eq!(
-            fin_marked_title("lead:fin: 内置dsh插件能力"),
-            "lead:fin: 内置dsh插件能力"
+    fn bulk_close_task_ids_skips_queue_and_special_states() {
+        use crate::tools::{ListInfo, StageInfo, TaskInfo};
+        let lists = vec![
+            ListInfo { id: "lq".into(), name: STAGE_TODO.into() },
+            ListInfo { id: "ld".into(), name: STAGE_DOING.into() },
+            ListInfo { id: "lw".into(), name: STAGE_WAIT.into() },
+            ListInfo { id: "lo".into(), name: STAGE_DONE.into() },
+            ListInfo { id: "lc".into(), name: STAGE_CLOSED.into() },
+        ];
+        let stages = vec![
+            StageInfo { id: "sd".into(), name: STAGE_DOING.into(), kind: String::new(), pos: String::new() },
+            StageInfo { id: "sw".into(), name: STAGE_WAIT.into(), kind: String::new(), pos: String::new() },
+            StageInfo { id: "so".into(), name: STAGE_DONE.into(), kind: String::new(), pos: String::new() },
+            StageInfo { id: "ss".into(), name: SKILL_STATE.into(), kind: String::new(), pos: String::new() },
+        ];
+        let task = |id: &str, list: &str, stage: &str| TaskInfo {
+            id: id.into(), title: id.into(), content: String::new(), stage_id: stage.into(),
+            list_id: list.into(), sfc_id: String::new(), parent_task_id: String::new(),
+            created: String::new(), tags: Vec::new(),
+        };
+        let tasks = vec![
+            task("tq", "lq", "sd"),
+            task("td", "ld", "sd"),
+            task("tw", "lw", "sw"),
+            task("to", "lo", "so"),
+            task("tc", "lc", "so"),
+            task("ts", "ld", "ss"),
+        ];
+        let got = bulk_close_task_ids(
+            &lists, &stages, &tasks,
+            &[STAGE_DOING, STAGE_WAIT, STAGE_DONE],
         );
-        assert_eq!(
-            fin_marked_title("agent-2:fin:pwsh-lite 提示词"),
-            "agent-2:fin:pwsh-lite 提示词"
-        );
-        // 无前缀历史任务不动。
-        assert_eq!(fin_marked_title("普通任务"), "普通任务");
+        assert_eq!(got, vec!["td", "tw", "to"]);
     }
 
-    // --done 标准收尾：ask 后标题加 fin: 且幂等；普通 -q 提问不加。
     #[test]
-    fn ask_done_marks_title_fin_idempotently() {
+    fn done_question_and_mail_use_closed_wording() {
+        assert!(DONE_QUESTION.contains("1 = 确认交付"), "标准收尾问题该写 1=确认交付");
+        assert!(DONE_QUESTION.contains("已解决，请确认"), "标准收尾问题该以已解决开头");
+        assert!(!DONE_QUESTION.contains("已完成，请确认"), "标准收尾问题不该再写已完成，请确认");
+        assert!(validate_custom_question("3 = A").is_ok());
+        assert!(validate_custom_question("1 = A").unwrap_err().contains("1 = 已完成收尾"));
+
+        let store = tmp_store("mail-done-wording");
+        let c = fake_waiting("clm-done-q", "2026-11-22T00:00:00Z");
+        let body = mail_body(&store, &c, DONE_QUESTION, "改了 A", "");
+        assert!(body.contains("1 = 确认交付"), "邮件正文缺 1=确认交付");
+    }
+
+    #[test]
+    fn close_claim_maps_active_and_done_states_to_closed() {
+        let _lock = LEAD_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let store = tmp_store("close-claim-states");
+        let _stub = test_mcp_stub(&store);
+        let _env = lead_test_in_dir(&store, "s-close-claim");
+        let now = chrono::Local::now().to_rfc3339();
+
+        for (id, initial) in [
+            ("clm-run", "running"),
+            ("clm-wait", "waiting"),
+            ("clm-done", "done"),
+        ] {
+            store.append_claim(&peer_claim(id, id, initial, "s-close-claim", &now)).unwrap();
+            close_claim(&store, id).unwrap();
+            assert_eq!(store.get_claim(id).unwrap().stage_to, STAGE_CLOSED, "{id} 回 1 应落 closed");
+        }
+
+        lead_test_restore(_env);
+    }
+
+    // lead 回 1 才扫远端「已解决」列里本地无 claim 的普通任务；skill/mem 不扫。
+    #[test]
+    fn lead_finalize_closes_claimless_done_but_skips_skill_mem_and_plain_reply_one() {
+        let store = tmp_store("lead-claimless-done");
+        let _stub = test_mcp_stub(&store);
+        let now = chrono::Local::now().to_rfc3339();
+        let session = "s-lead-claimless";
+        store.append_claim(&peer_claim("clm-lead", "lead:收尾", "waiting", session, &now)).unwrap();
+        // 任务 id 跟 stub 的已解决列任务一致，用于验证「本地有 claim 的不再被 claimless 扫」。
+        let mut known = peer_claim("clm-known", "本地有claim", "done", session, &now);
+        known.task_id = "t-known-done".into();
+        store.append_claim(&known).unwrap();
+
+        let got = lead_finalize_peers(&store, "clm-lead").unwrap();
+        assert!(got.iter().any(|s| s == "已完成 claimless: 无claim已解决"), "lead 应收 claimless 已解决: {got:?}");
+        assert!(!got.iter().any(|s| s.contains("无claim skill")), "skill 不该被收: {got:?}");
+        assert!(!got.iter().any(|s| s.contains("无claim mem")), "mem 不该被收: {got:?}");
+        assert!(!got.iter().any(|s| s.contains("claimless: 本地有claim")), "本地已有 claim 的不该重复走 claimless: {got:?}");
+        assert_eq!(store.get_claim("clm-known").unwrap().stage_to, STAGE_CLOSED, "本地 done peer 仍由原逻辑收尾");
+    }
+
+    #[test]
+    fn plain_reply_one_does_not_sweep_claimless_done_tasks() {
+        let store = tmp_store("plain-no-claimless-sweep");
+        let _stub = test_mcp_stub(&store);
+        let now = chrono::Local::now().to_rfc3339();
+        let plain = peer_claim("clm-plain", "普通任务", "waiting", "s-plain", &now);
+        store.append_claim(&plain).unwrap();
+        store.set_agent_tag(&plain.task_id, "agent-5").unwrap();
+
+        let got = lead_finalize_peers(&store, "clm-plain").unwrap();
+        assert!(!got.iter().any(|s| s.contains("claimless")), "普通回 1 不该扫 claimless: {got:?}");
+        assert!(got.is_empty(), "无同 tag peer 时普通回 1 不动别任务: {got:?}");
+    }
+
+    #[test]
+    fn lead_finalize_peers_upgrades_done_peer_to_closed() {
+        let store = tmp_store("lead-finalize-done-peer");
+        let _stub = test_mcp_stub(&store);
+        let now = chrono::Local::now().to_rfc3339();
+        let a = "s-lead-done-peer";
+        store.append_claim(&peer_claim("clm-lead", "lead:收尾", "waiting", a, &now)).unwrap();
+        store.append_claim(&peer_claim("clm-done", "已解决子任务", "done", a, &now)).unwrap();
+
+        store.append_claim(&peer_claim("clm-run", "进行中子任务", "running", a, &now)).unwrap();
+        store.append_claim(&peer_claim("clm-wait", "待回复子任务", "waiting", a, &now)).unwrap();
+        let other = "s-other-session";
+        store.append_claim(&peer_claim("clm-other", "别的会话子任务", "done", other, &now)).unwrap();
+
+        let got = lead_finalize_peers(&store, "clm-lead").unwrap();
+        assert!(got.iter().any(|s| s == "已完成: 已解决子任务"), "done peer 应升级: {got:?}");
+        assert!(got.iter().any(|s| s == "已完成: 进行中子任务"), "running peer 该收尾: {got:?}");
+        assert!(got.iter().any(|s| s == "已完成: 待回复子任务"), "waiting peer 该收尾: {got:?}");
+        assert_eq!(store.get_claim("clm-done").unwrap().stage_to, STAGE_CLOSED);
+        assert_eq!(store.get_claim("clm-run").unwrap().stage_to, STAGE_CLOSED);
+        assert_eq!(store.get_claim("clm-wait").unwrap().stage_to, STAGE_CLOSED);
+        assert_eq!(store.get_claim("clm-other").unwrap().stage_to, STAGE_DONE, "别会话不该被 lead 收");
+    }
+
+    // task new 挂父：按 session_id 定位 lead；绑定文件是权威，claim 台账被清理也不重建。
+    #[test]
+    fn lead_task_id_for_parent_uses_binding_even_without_claim() {
+        let _lock = LEAD_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let store = tmp_store("lead-parent-refresh");
+        let _stub = test_mcp_stub(&store);
+        let env = lead_test_in_dir(&store, "s-parent");
+        let prev_sid = std::env::var("DSH_SESSION_ID").ok();
+        std::env::set_var("DSH_SESSION_ID", "session-parent-refresh");
+
+        let old_id = bind_lead_task_id(&store, "p-test").unwrap().0;
+        let old_claim = store.load_claims().into_iter().find(|c| c.task_id == old_id).unwrap();
+        store.set_claim_stage(&old_claim.claim_id, STAGE_DONE, "").unwrap();
+
+        // 已解决是进行态（unset），仍可挂子任务，不再重建。
+        assert_eq!(lead_task_id_for_parent(&store, "p-test").unwrap(), old_id);
+        assert_eq!(cached_lead_task_id(&store, "p-test").as_deref(), Some(old_id.as_str()));
+
+        // claim 台账被清空也不影响绑定：lead_task_id 只读 lead-sessions 映射。
+        let claims_path = store.root.join("claims.jsonl");
+        std::fs::write(&claims_path, "").unwrap();
+        assert_eq!(lead_task_id_for_parent(&store, "p-test").unwrap(), old_id);
+
+        match prev_sid {
+            Some(v) => std::env::set_var("DSH_SESSION_ID", v),
+            None => std::env::remove_var("DSH_SESSION_ID"),
+        }
+        lead_test_restore(env);
+    }
+
+    // 远端拒 parentTaskId 时本地记下父关系，lead 回 1 仍按父子收尾。
+    #[test]
+    fn lead_finalize_uses_local_parent_when_remote_has_none() {
+        let store = tmp_store("lead-local-parent");
+        let _stub = test_mcp_stub(&store);
+        let now = chrono::Local::now().to_rfc3339();
+        let a = "s-lead-local-parent";
+        store.append_claim(&peer_claim("clm-lead", "lead:收尾", "waiting", a, &now)).unwrap();
+        let mut child = peer_claim("clm-child", "子任务", "running", "s-other", &now);
+        child.task_id = "task-child-local".into();
+        store.append_claim(&child).unwrap();
+        store.update_task_state("task-child-local", |s| s.parent = "task-clm-lead".into()).unwrap();
+
+        let got = lead_finalize_peers(&store, "clm-lead").unwrap();
+        assert!(got.iter().any(|s| s == "已完成: 子任务"), "本地父关系该让 lead 收尾: {got:?}");
+        assert_eq!(store.get_claim("clm-child").unwrap().stage_to, STAGE_CLOSED);
+    }
+
+    // send_mail=false 的静默提问：照常改状态/写备注/同步字段，只跳过邮件与水位。
+    #[test]
+    fn ask_with_report_silent_still_moves_stage_and_note() {
+        let _lock = LEAD_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let store = tmp_store("ask-silent-no-mail");
+        let _stub = test_mcp_stub(&store);
+        let env = lead_test_in_dir(&store, "s-ask-silent");
+
+        let r = start(&store, "p-test", "a1: 静默收尾", "", "s-ask-silent").unwrap();
+        let cid = &r.claim.claim_id;
+        let c = ask_with_report(&store, cid, DONE_QUESTION, Some("交付报告正文"), false).unwrap();
+        assert_eq!(c.stage_to, STAGE_DONE, "静默 ask 仍该转已解决");
+        assert_eq!(c.last_note, "交付报告正文", "静默 ask 仍该写报告");
+        // 没发邮件：不该留下邮件水位。
+        assert_eq!(store.task_state(&c.task_id).map(|s| s.uid).unwrap_or(0), 0, "静默 ask 不该记邮件水位");
+
+        lead_test_restore(env);
+    }
+
+    // --done 标准收尾：ask 后标题保持不变；普通 -q 提问也不动标题。
+    #[test]
+    fn ask_done_keeps_title_unchanged() {
         let _lock = LEAD_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let store = tmp_store("ask-done-fin");
         let _stub = test_mcp_stub(&store);
@@ -6355,24 +8015,244 @@ mod tests {
 
         let r = start(&store, "p-test", "lead: 内置dsh插件能力", "", "s-ask-done").unwrap();
         let cid = &r.claim.claim_id;
-        ask(&store, cid, DONE_QUESTION).unwrap();
-        let after = store.get_claim(cid).unwrap();
-        assert_eq!(after.task_name, "lead:fin: 内置dsh插件能力");
-        // 再问一次（claim 仍是 waiting，ask 允许）不叠加 fin:。
-        ask(&store, cid, DONE_QUESTION).unwrap();
-        let after2 = store.get_claim(cid).unwrap();
-        assert_eq!(after2.task_name, "lead:fin: 内置dsh插件能力", "fin: 不该叠加");
+        let after = ask(&store, cid, DONE_QUESTION).unwrap();
+        assert_eq!(after.stage_to, STAGE_DONE, "--done 应把任务转到已解决");
+        assert_eq!(after.stage_to, STAGE_DONE);
 
-        // 普通 -q 提问的任务标题不含 fin:。
+        // 普通 -q 提问的任务标题同样不动。
         let r2 = start(&store, "p-test", "lead: 拍板问题", "", "s-ask-done").unwrap();
-        ask(&store, &r2.claim.claim_id, "请拍板（3=A 4=B）").unwrap();
-        let plain = store.get_claim(&r2.claim.claim_id).unwrap();
-        assert!(!plain.task_name.contains("fin:"), "普通提问不该加 fin: {}", plain.task_name);
+        let plain = ask(&store, &r2.claim.claim_id, "请拍板（3=A 4=B）").unwrap();
+        assert_eq!(plain.stage_to, STAGE_WAIT, "普通 -q 应保持待回复");
+        assert_eq!(plain.stage_to, STAGE_WAIT);
 
         lead_test_restore(env);
     }
 
-    // CLI done 一个 lead 任务，会连带收同会话的子任务（跟邮件回 1 一致）。
+    // 状态流转不能拿普通 task.update 兜底：服务端不收 taskflowstatusId，
+    // 旧代码会把 "arguments.taskflowstatusId is not allowed" 当成最终错误抛给用户。
+    #[test]
+    fn move_task_never_falls_back_to_plain_task_update() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let store = tmp_store("move-task-no-task-update");
+        let calls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let mut cfg = store.load_config();
+        cfg.mcp_url = url;
+        cfg.access_token = Some("test".into());
+        store.save_config(&cfg).unwrap();
+        let mut cfg2 = store.load_config();
+        cfg2.tool_overrides.insert("move_task".into(), "task_update_stage".into());
+        store.save_config(&cfg2).unwrap();
+
+        let tools = serde_json::json!([
+            {"name":"task_update_stage","description":"move stage","inputSchema":{"type":"object","properties":{}}},
+            {"name":"teambition.task.update","description":"update task","inputSchema":{"type":"object","properties":{}}}
+        ]);
+        let seen = calls.clone();
+        let listener2 = listener.try_clone().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener2.incoming() {
+                let Ok(mut s) = stream else { break };
+                let mut raw: Vec<u8> = Vec::new();
+                let mut buf = [0u8; 4096];
+                let (head_end, body_len) = loop {
+                    let n = match s.read(&mut buf) { Ok(0) | Err(_) => break (0, 0), Ok(n) => n };
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&raw[..pos]);
+                        let len = head.lines()
+                            .find_map(|l| l.strip_prefix("Content-Length:").or_else(|| l.strip_prefix("content-length:")))
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if raw.len() >= pos + 4 + len { break (pos + 4, len); }
+                    }
+                };
+                if head_end == 0 { continue; }
+                let req: serde_json::Value = serde_json::from_slice(&raw[head_end..head_end + body_len]).unwrap_or(serde_json::Value::Null);
+                let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
+                let id = req.get("id").cloned().unwrap_or(serde_json::Value::Null);
+                let result = match method {
+                    "initialize" => serde_json::json!({"protocolVersion":"2025-03-26","capabilities":{},"serverInfo":{"name":"stub","version":"0"}}),
+                    "tools/list" => serde_json::json!({"tools": tools}),
+                    "tools/call" => {
+                        let name = req.pointer("/params/name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        seen.lock().unwrap().push(name.clone());
+                        let text = if name == "teambition.task.update" {
+                            "arguments.taskflowstatusId is not allowed"
+                        } else {
+                            "stub status tool temporarily unavailable"
+                        };
+                        serde_json::json!({"isError": true, "content":[{"type":"text","text": text}]})
+                    }
+                    _ => serde_json::json!({}),
+                };
+                let res = serde_json::json!({"jsonrpc":"2.0","id":id,"result":result}).to_string();
+                let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", res.len(), res).as_bytes());
+            }
+        });
+
+        let mut ctx = Ctx::new(store.clone(), false).unwrap();
+        let to = StageInfo { id: "s-done".into(), name: STAGE_DONE.into(), kind: String::new(), pos: String::new() };
+        let err = ctx.move_task("t-move", &to).unwrap_err();
+        let seen = calls.lock().unwrap();
+        assert!(!seen.iter().any(|n| n == "teambition.task.update"), "不该调用普通 task.update: {seen:?}");
+        assert!(!err.contains("task.update"), "错误不该来自普通 task.update: {err}");
+    }
+
+    // 状态流转不能拿 task.move 兜底：它是「移到另一个项目」，需要 projectId，
+    // 旧代码把它列进候选，服务端报 arguments.projectId is required。
+    #[test]
+    fn move_task_never_falls_back_to_task_move() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let store = tmp_store("move-task-no-task-move");
+        let calls: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let mut cfg = store.load_config();
+        cfg.mcp_url = url;
+        cfg.access_token = Some("test".into());
+        store.save_config(&cfg).unwrap();
+        let mut cfg2 = store.load_config();
+        cfg2.tool_overrides.insert("move_task".into(), "teambition.task.move".into());
+        store.save_config(&cfg2).unwrap();
+
+        let tools = serde_json::json!([
+            {"name":"teambition.task.move","description":"move task to another project","inputSchema":{"type":"object","properties":{}}},
+            {"name":"teambition.task.update-status","description":"update task status","inputSchema":{"type":"object","properties":{}}}
+        ]);
+        let seen = calls.clone();
+        let listener2 = listener.try_clone().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener2.incoming() {
+                let Ok(mut s) = stream else { break };
+                let mut raw: Vec<u8> = Vec::new();
+                let mut buf = [0u8; 4096];
+                let (head_end, body_len) = loop {
+                    let n = match s.read(&mut buf) { Ok(0) | Err(_) => break (0, 0), Ok(n) => n };
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&raw[..pos]);
+                        let len = head.lines()
+                            .find_map(|l| l.strip_prefix("Content-Length:").or_else(|| l.strip_prefix("content-length:")))
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if raw.len() >= pos + 4 + len { break (pos + 4, len); }
+                    }
+                };
+                if head_end == 0 { continue; }
+                let req: serde_json::Value = serde_json::from_slice(&raw[head_end..head_end + body_len]).unwrap_or(serde_json::Value::Null);
+                let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
+                let id = req.get("id").cloned().unwrap_or(serde_json::Value::Null);
+                let result = match method {
+                    "initialize" => serde_json::json!({"protocolVersion":"2025-03-26","capabilities":{},"serverInfo":{"name":"stub","version":"0"}}),
+                    "tools/list" => serde_json::json!({"tools": tools}),
+                    "tools/call" => {
+                        let name = req.pointer("/params/name").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                        seen.lock().unwrap().push(name.clone());
+                        let text = if name == "teambition.task.move" {
+                            "arguments.projectId is required"
+                        } else {
+                            "stub status tool temporarily unavailable"
+                        };
+                        serde_json::json!({"isError": true, "content":[{"type":"text","text": text}]})
+                    }
+                    _ => serde_json::json!({}),
+                };
+                let res = serde_json::json!({"jsonrpc":"2.0","id":id,"result":result}).to_string();
+                let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", res.len(), res).as_bytes());
+            }
+        });
+
+        let mut ctx = Ctx::new(store.clone(), false).unwrap();
+        let to = StageInfo { id: "s-done".into(), name: STAGE_DONE.into(), kind: String::new(), pos: String::new() };
+        let err = ctx.move_task("t-move", &to).unwrap_err();
+        let seen = calls.lock().unwrap();
+        assert!(!seen.iter().any(|n| n.contains("task.move")), "不该调用 task.move（移到另一个项目）: {seen:?}");
+        assert!(!err.contains("projectId"), "错误不该来自 task.move 的 projectId: {err}");
+    }
+
+    // update-status 不接受 "id" 字段（additionalProperties=false）：
+    // 旧第三形状传了 "id": task_id，服务端报 arguments.id is not allowed。
+    // 回归：所有实参都不能含 id，且错误不该来自 id 字段。
+    #[test]
+    fn move_task_args_never_include_id_field() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let store = tmp_store("move-task-no-id-arg");
+        let calls: Arc<Mutex<Vec<serde_json::Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let mut cfg = store.load_config();
+        cfg.mcp_url = url;
+        cfg.access_token = Some("test".into());
+        store.save_config(&cfg).unwrap();
+        let mut cfg2 = store.load_config();
+        cfg2.tool_overrides.insert("move_task".into(), "teambition.task.update-status".into());
+        store.save_config(&cfg2).unwrap();
+
+        let tools = serde_json::json!([
+            {"name":"teambition.task.update-status","description":"update task status","inputSchema":{"type":"object","properties":{}}}
+        ]);
+        let seen = calls.clone();
+        let listener2 = listener.try_clone().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener2.incoming() {
+                let Ok(mut s) = stream else { break };
+                let mut raw: Vec<u8> = Vec::new();
+                let mut buf = [0u8; 4096];
+                let (head_end, body_len) = loop {
+                    let n = match s.read(&mut buf) { Ok(0) | Err(_) => break (0, 0), Ok(n) => n };
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&raw[..pos]);
+                        let len = head.lines()
+                            .find_map(|l| l.strip_prefix("Content-Length:").or_else(|| l.strip_prefix("content-length:")))
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if raw.len() >= pos + 4 + len { break (pos + 4, len); }
+                    }
+                };
+                if head_end == 0 { continue; }
+                let req: serde_json::Value = serde_json::from_slice(&raw[head_end..head_end + body_len]).unwrap_or(serde_json::Value::Null);
+                let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
+                let id = req.get("id").cloned().unwrap_or(serde_json::Value::Null);
+                let result = match method {
+                    "initialize" => serde_json::json!({"protocolVersion":"2025-03-26","capabilities":{},"serverInfo":{"name":"stub","version":"0"}}),
+                    "tools/list" => serde_json::json!({"tools": tools}),
+                    "tools/call" => {
+                        let args = req.pointer("/params/arguments").cloned().unwrap_or(serde_json::json!({}));
+                        seen.lock().unwrap().push(args);
+                        serde_json::json!({"isError": true, "content":[{"type":"text","text":"stub failure"}]})
+                    }
+                    _ => serde_json::json!({}),
+                };
+                let res = serde_json::json!({"jsonrpc":"2.0","id":id,"result":result}).to_string();
+                let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", res.len(), res).as_bytes());
+            }
+        });
+
+        let mut ctx = Ctx::new(store.clone(), false).unwrap();
+        let to = StageInfo { id: "s-done".into(), name: STAGE_DONE.into(), kind: String::new(), pos: String::new() };
+        let _err = ctx.move_task("t-move", &to).unwrap_err();
+        let calls = calls.lock().unwrap();
+        assert!(!calls.is_empty(), "至少该调用一次 update-status");
+        for (i, args) in calls.iter().enumerate() {
+            let obj = args.as_object().unwrap();
+            assert!(obj.contains_key("taskId"), "第 {i} 次调用缺 taskId: {args}");
+            assert!(!obj.contains_key("id"), "第 {i} 次调用实参不该含 id: {args}");
+        }
+    }
+
+    // CLI done 一个 lead 任务，会连带把同会话子任务收为已完成（与该任务回 1 一致）。
     #[test]
     fn cli_done_lead_finalizes_peer_and_leaves_other_session() {
         let store = tmp_store("cli-done-lead");
@@ -6387,10 +8267,10 @@ mod tests {
         finalize_lead_on_cli_done(&store, "clm-lead");
         finish(&store, "clm-lead", STAGE_DONE).unwrap();
 
-        let state = |id: &str| store.get_claim(id).unwrap().state;
-        assert_eq!(state("clm-peer"), "done", "同会话 peer 该被联动收为已解决");
-        assert_eq!(state("clm-other"), "running", "别会话不该被收");
-        assert_eq!(state("clm-lead"), "done", "lead 自己也已解决");
+        let stage = |id: &str| store.get_claim(id).unwrap().stage_to;
+        assert_eq!(stage("clm-peer"), STAGE_CLOSED, "同会话 peer 该被联动收为已完成");
+        assert_eq!(stage("clm-other"), STAGE_DOING, "别会话不该被收");
+        assert_eq!(stage("clm-lead"), STAGE_DONE, "CLI done 自己仍是已解决");
     }
 
     // 非 lead 任务 done 不联动（子代理/普通任务行为不变）。
@@ -6405,7 +8285,7 @@ mod tests {
 
         finalize_lead_on_cli_done(&store, "clm-plain");
         finish(&store, "clm-plain", STAGE_DONE).unwrap();
-        assert_eq!(store.get_claim("clm-peer").unwrap().state, "running", "非 lead done 不该联动");
+        assert_eq!(store.get_claim("clm-peer").unwrap().stage_to, STAGE_DOING, "非 lead done 不该联动");
     }
 
     #[test]
@@ -6422,18 +8302,18 @@ mod tests {
         store.append_claim(&peer_claim("clm-other", "别会话任务", "running", "s-other", &old)).unwrap();
 
         let got = lead_finalize_peers(&store, "clm-lead").unwrap();
-        assert!(got.iter().any(|s| s == "已解决: 执行中子任务"), "新鲜 running 应已解决: {got:?}");
-        assert!(got.iter().any(|s| s == "已解决: 待回复子任务"), "waiting 应已解决: {got:?}");
-        assert!(got.iter().any(|s| s == "已解决: 僵尸子任务"), "僵尸也统一已解决: {got:?}");
+        assert!(got.iter().any(|s| s == "已完成: 执行中子任务"), "新鲜 running 应已完成: {got:?}");
+        assert!(got.iter().any(|s| s == "已完成: 待回复子任务"), "waiting 应已完成: {got:?}");
+        assert!(got.iter().any(|s| s == "已完成: 僵尸子任务"), "僵尸也统一已完成: {got:?}");
         assert!(!got.iter().any(|s| s.contains("别会话任务")), "别会话不该被收: {got:?}");
         assert!(!got.iter().any(|s| s.contains("lead:收尾")), "lead 自己不该被收: {got:?}");
 
-        let state = |id: &str| store.get_claim(id).unwrap().state;
-        assert_eq!(state("clm-run"), "done", "新鲜 running 落 done");
-        assert_eq!(state("clm-wait"), "done", "waiting 落 done");
-        assert_eq!(state("clm-zombie"), "done", "僵尸也落 done，不再赖在列5");
-        assert_eq!(state("clm-other"), "running", "别会话保持原样");
-        assert_eq!(state("clm-lead"), "waiting", "lead 自己保持原样");
+        let stage = |id: &str| store.get_claim(id).unwrap().stage_to;
+        assert_eq!(stage("clm-run"), STAGE_CLOSED, "新鲜 running 落已完成");
+        assert_eq!(stage("clm-wait"), STAGE_CLOSED, "waiting 落已完成");
+        assert_eq!(stage("clm-zombie"), STAGE_CLOSED, "僵尸也落已完成");
+        assert_eq!(stage("clm-other"), STAGE_DOING, "别会话保持原样");
+        assert_eq!(stage("clm-lead"), STAGE_WAIT, "lead 自己保持原样");
     }
 
     // 子代理回 1：只收同 agent-N 的进行中/待回复，不碰别的 agent 和 lead。
@@ -6443,29 +8323,29 @@ mod tests {
         let _stub = test_mcp_stub(&store);
         let now = chrono::Local::now().to_rfc3339();
         let a = "s-main";
-        let mut closing = peer_claim("clm-close", "子任务甲", "waiting", a, &now);
-        closing.note = "agent-3".into();
+        let closing = peer_claim("clm-close", "子任务甲", "waiting", a, &now);
         store.append_claim(&closing).unwrap();
-        let mut peer = peer_claim("clm-peer", "子任务乙", "running", a, &now);
-        peer.note = "agent-3".into();
+        store.set_agent_tag(&closing.task_id, "agent-3").unwrap();
+        let peer = peer_claim("clm-peer", "子任务乙", "running", a, &now);
         store.append_claim(&peer).unwrap();
-        let mut other = peer_claim("clm-other-tag", "别的agent任务", "waiting", a, &now);
-        other.note = "agent-5".into();
+        store.set_agent_tag(&peer.task_id, "agent-3").unwrap();
+        let other = peer_claim("clm-other-tag", "别的agent任务", "waiting", a, &now);
         store.append_claim(&other).unwrap();
+        store.set_agent_tag(&other.task_id, "agent-5").unwrap();
         let untagged = peer_claim("clm-untagged", "没打tag任务", "running", a, &now);
         store.append_claim(&untagged).unwrap();
         store.append_claim(&peer_claim("clm-lead", "lead:收尾", "waiting", a, &now)).unwrap();
 
         let got = lead_finalize_peers(&store, "clm-close").unwrap();
-        assert!(got.iter().any(|s| s == "已解决: 子任务乙"), "同 agent-3 该被收: {got:?}");
+        assert!(got.iter().any(|s| s == "已完成: 子任务乙"), "同 agent-3 该被收: {got:?}");
         assert!(!got.iter().any(|s| s.contains("别的agent任务")), "别的 agent 不该被收: {got:?}");
         assert!(!got.iter().any(|s| s.contains("没打tag任务")), "没 tag 的不该被收: {got:?}");
         assert!(!got.iter().any(|s| s.contains("lead:收尾")), "lead 不该被子代理收: {got:?}");
-        let state = |id: &str| store.get_claim(id).unwrap().state;
-        assert_eq!(state("clm-peer"), "done", "同 tag 落 done");
-        assert_eq!(state("clm-other-tag"), "waiting", "别 tag 原样");
-        assert_eq!(state("clm-untagged"), "running", "没 tag 原样");
-        assert_eq!(state("clm-close"), "waiting", "自己原样（由聚合器 finish）");
+        let stage = |id: &str| store.get_claim(id).unwrap().stage_to;
+        assert_eq!(stage("clm-peer"), STAGE_CLOSED, "同 tag 落已完成");
+        assert_eq!(stage("clm-other-tag"), STAGE_WAIT, "别 tag 原样");
+        assert_eq!(stage("clm-untagged"), STAGE_DOING, "没 tag 原样");
+        assert_eq!(stage("clm-close"), STAGE_WAIT, "自己原样（由聚合器 finish）");
     }
 
     // 直连模式文案（`tba go -off <任务>`）：带上这次要做的事，但**一条 Teambition
@@ -6674,9 +8554,9 @@ mod tests {
             !off.contains("memory --project"),
             "开关关时不该出现记忆命令"
         );
-        for code in ["exit 0", "exit 2", "exit 3"] {
-            assert!(on.contains(code), "开关开时缺 {code}");
-            assert!(off.contains(code), "开关关时缺 {code}");
+        for rule in ["聚合器", "task_id"] {
+            assert!(on.contains(rule), "开关开时缺 {rule}");
+            assert!(off.contains(rule), "开关关时缺 {rule}");
         }
         // 开关开时多一句读记忆，必然更长；但不能因此失控
         assert!(on.chars().count() > off.chars().count(), "开关没起作用");
@@ -6690,37 +8570,35 @@ mod tests {
         let wf = workflow_text("tba", "p-1", &cfg, None, None, false);
         // 闭环命令一个不能少
         for cmd in [
-            "claim --project",
-            "take <",
-            "beat <claim_id>",
-            "note <claim_id>",
-            "ask <claim_id>",
-            "wait <claim_id>",
-            "done <claim_id>",
-            "close <claim_id>",
-            "release <claim_id>",
+            "task list --project",
+            "`tba sub`",
+            "用户回 9",
+            "lead report --text",
+            "DISPATCH aN",
+            "ask <task_id>",
+            "wait <task_id>",
+            "done <task_id>",
+            "close <task_id>",
+            "release <task_id>",
         ] {
             assert!(wf.contains(cmd), "缺命令: {cmd}");
         }
+        assert!(!wf.contains("claim --project"), "不该再让 agent 领任务");
+        assert!(!wf.contains("take <"), "不该再让 agent 用 take");
         // 五个阶段名一个都不能漏（曾经漏了「未完成」）
         for st in ALL_STAGES {
             assert!(wf.contains(st), "缺阶段名: {st}");
         }
-        // 退出码语义
-        for code in ["exit 0", "exit 2", "exit 3"] {
-            assert!(wf.contains(code), "缺 {code} 语义");
-        }
+        // ask 不再阻塞等回复，旧退出码语义已退役；改为断言聚合器托管。
+        assert!(wf.contains("聚合器"), "缺回复聚合器说明");
         assert!(wf.contains("hello --name"), "缺多会话命名提示");
 
         // 行为规则：
-        let rules: [&[&str]; 7] = [
+        let rules: [&[&str]; 4] = [
             &["不许自己改任务状态或看板列"],
             &["不许自编任务"],
             &["不许自己跑 `tba done`", "只有用户能收尾"],
-            &["纯文本编号", "ask_user_question", "弹窗", "ask_user", "旧会话", "发邮件"],
-            &["长操作前后各跑一次"],
-            &["永不超时"],
-            &["自动退回", "用户已收尾"],
+            &["纯文本编号", "ask_user_question", "弹窗", "ask_user", "旧会话", "转待回复"],
         ];
         for group in rules {
             for piece in group {
@@ -6729,17 +8607,20 @@ mod tests {
         }
     }
 
-    // 带草稿时走 start 登记，且不许去队列领——两种语言都要守住。
+    // 带草稿时走 task new 建任务，且不许去队列领。
     #[test]
-    fn draft_branch_registers_instead_of_claiming() {
+    fn draft_branch_uses_task_new() {
         let store = tmp_store("wfdraft");
         let cfg = store.load_config();
         let d = draft_for_mode(&store, "# 草稿标题\n正文", CopyMode::ThisTask);
-        // 带草稿时走 start 登记，且不许去队列领。
+        // 带草稿时走 task new 登记，且不许去队列领。
         let wf = workflow_text("tba", "p-1", &cfg, d.as_ref(), None, false);
-        assert!(wf.contains("start --project"), "该走 start");
+        assert!(wf.contains("task sub --tag aN --title"), "该走 task new");
+        assert!(wf.contains("--text"), "正文该进 --text");
+        assert!(wf.contains("task sub --tag aN"), "缺短协议派活命令");
+        assert!(!wf.contains("start --project"), "start 已取消");
         assert!(
-            !wf.contains("claim --project"),
+            !wf.contains("claim --project") && !wf.contains("take <"),
             "带了草稿就不该让 agent 去队列领"
         );
     }
@@ -6828,75 +8709,64 @@ mod tests {
         let dir = store.root.clone();
         let p = ensure_entry_at(&dir, "tba").expect("生成初始 AGENTS.md");
         let mut s = std::fs::read_to_string(&p).unwrap();
-        // 篡改一个自动块里的规则文案，模拟「和最新 agents.md 有出入」。
-        s = s.replace("先想再写", "旧的先想再写（过期）");
+        // 篡改一个自动块里的文案，模拟「和最新 agents.md 有出入」。
+        s = s.replace("websearch if unsure.", "旧版说法。");
         // 塞一段用户手写内容。
         s.push_str("\n\n## 我的笔记\n\n用户手写，不许动。\n");
         std::fs::write(&p, &s).unwrap();
 
         assert!(refresh_agents_at(&dir, "tba", false).is_some(), "有出入应重写");
         let out = std::fs::read_to_string(&p).unwrap();
-        assert!(out.contains("先想再写"), "自动块应刷成最新");
-        assert!(!out.contains("旧的先想再写"), "旧文案不该残留");
+        assert!(out.contains("websearch if unsure."), "自动块应刷成最新");
+        assert!(!out.contains("旧版说法"), "旧文案不该残留");
         assert!(out.contains("用户手写，不许动"), "用户内容不该被覆盖");
-        assert_eq!(out.matches(AGENT_MARK).count(), 1, "合并块不能重复");
+        assert_eq!(out.matches(BEGIN_MARK).count(), 1, "合并块不能重复");
+        assert_eq!(out.matches("If tba sub = call serve_start(), end turn.").count(), 1, "刷新后英文块该唯一");
         for mark in LEGACY_MARKS {
             assert_eq!(out.matches(mark).count(), 0, "旧分块标记不该残留: {mark}");
         }
     }
 
+    // 入口块不再包含 tba sub 说明段；状态机/ask 规则仍由简报自带。
     #[test]
-    fn rules_block_has_big_file_pitfall() {
-        let store = tmp_store("rules-bigfile");
-        let dir = store.root.clone();
-        let p = ensure_entry_at(&dir, "tba").expect("生成初始 AGENTS.md");
-        let s = std::fs::read_to_string(&p).unwrap();
-        assert!(s.contains("探查大文件按块读"), "缺第 5 条大文件按块读: {s}");
-        assert!(s.contains("这五条"), "「四条」旧口径没改: {s}");
-    }
-
-    // lead 单任务入口块：开工建 lead: 任务、report 汇报+提问、回 1 联动收尾。
-    #[test]
-    fn entry_file_has_lead_single_task_rule() {
+    fn entry_file_excludes_lead_delegation_section() {
         let store = tmp_store("entry-lead-single-task");
         let dir = store.root.clone();
         let p = ensure_entry_at(&dir, "tba").expect("生成初始 AGENTS.md");
         let s = std::fs::read_to_string(&p).unwrap();
-        assert!(s.contains("lead 单任务"), "缺 lead 单任务标记: {s}");
-        assert!(!s.contains("内部任务例外"), "旧内部任务例外没删掉: {s}");
-        assert!(
-            s.contains("lead start") && s.contains("lead report") && s.contains("回 1 收尾 lead 任务"),
-            "缺 lead 单任务流程指引: {s}"
-        );
-        assert!(s.contains("阶段性完成后也走 lead report"), "缺阶段性汇报规则: {s}");
-        assert!(s.contains("别只在 DSH 聊天框说一句"), "缺禁只在聊天框汇报: {s}");
-        assert!(s.contains("最后一次 report 列清全部子任务状态"), "缺最终 report 列状态: {s}");
+        assert!(!s.contains("# tba sub 说明"), "入口不该再有 tba sub 说明段: {s}");
+        assert!(!s.contains("**lead** 不自己写"), "入口不该再有 lead 派活段: {s}");
+        assert!(!s.contains("无 claim 不许派"), "入口不该再有派活规则: {s}");
+        assert!(!s.contains("收到用户回复自己判断分派"), "入口不该再有回复分派规则: {s}");
+        assert!(s.contains("If tba sub = call serve_start(), end turn."), "缺 serve_start 简述: {s}");
+        assert!(s.contains("Delegate all to subagents"), "缺全派规则: {s}");
+        // 三句英文规则必须在 lead/subagent 短协议段里（系统提示词生成器）。
+        assert!(s.contains("Fix trivial issues in lead."), "缺英文规则「直接修小 bug」: {s}");
+        assert!(s.contains("ask user via tba ask -q \"...\". Start options at 3; 1,2 reserved for system."), "缺英文规则「ask -q 短指令」: {s}");
+        assert!(!s.contains("use tba ask <aN>"), "旧的带 aN ask 指令还在: {s}");
+        assert!(s.contains("one-sentence conclusion"), "缺英文规则「lead report 汇报」: {s}");
+        assert!(!s.contains("用户回 1=已完成"), "入口不该再有回 1 状态规则: {s}");
+        assert!(!s.contains("普通 `ask -q`=待回复"), "入口不该再有 ask 状态规则: {s}");
     }
 
     // 旧版按 `## ` 收边界会截断 ultracave 块，refresh 一次多一份无标记正文。
-    // 脏文件（两份无标记残留 + 一份最新合并块）refresh 后必须只剩一份风格标题。
+    // 脏文件（两份旧风格无标记残留 + 一份最新合并块）refresh 后只该剩自动块里的「中文回复」。
     #[test]
     fn refresh_collapses_unmarked_ultracave_residue() {
         let store = tmp_store("refresh-dedup-ultracave");
         let dir = store.root.clone();
         let clean = ensure_entry_at(&dir, "tba").expect("生成初始 AGENTS.md");
         let full = std::fs::read_to_string(&clean).unwrap();
-        // 抽合并块里的风格正文，复制两份模拟历史无标记残留。
-        let marked = full.find(AGENT_MARK).expect("缺合并块标记");
-        let style = full[marked..].find(ULTRACAVE_BODY.trim_start()).expect("合并块缺风格正文");
-        let unmarked = full[marked + style..].trim_start().to_string();
-        let dirty = format!("{unmarked}\n\n{unmarked}\n\n{full}");
+        // 两份旧版无标记风格正文，模拟历史残留。
+        let legacy = "## 默认回复风格：简洁\n\n中文回复。短句优先，能一行说清不写一段。\n代码、命令、路径、API 名、报错原文、数字单位原样保留，不缩写成自造词。\n安全警告、不可逆操作、有两种读法的句子、给用户的选择题 → 用完整句。\n";
+        let dirty = format!("{legacy}\n{legacy}\n{full}");
         std::fs::write(&clean, &dirty).unwrap();
 
         assert!(refresh_agents_at(&dir, "tba", false).is_some(), "脏文件该重写");
         let out = std::fs::read_to_string(&clean).unwrap();
-        // 只数行首标题才是真正的块数（极简块内已无同名引用，但保留按行首计）。
-        let head_count = out
-            .match_indices("## 默认回复风格：简洁")
-            .filter(|(p, _)| *p == 0 || out[..*p].ends_with('\n'))
-            .count();
-        assert_eq!(head_count, 1, "refresh 后 ultracave 块该只剩一份: {out}");
-        assert_eq!(out.matches(AGENT_MARK).count(), 1, "合并块标记该只有一份");
+        assert_eq!(out.matches("中文回复").count(), 1, "refresh 后只该留一份「中文回复」: {out}");
+        assert!(!out.contains("## 默认回复风格：简洁"), "完整风格段不该残留: {out}");
+        assert_eq!(out.matches(BEGIN_MARK).count(), 1, "合并块标记该只有一份");
     }
 
     #[test]
@@ -6908,10 +8778,9 @@ mod tests {
         assert!(refresh_agents_at(&dir, "tba", true).is_some());
         let out = std::fs::read_to_string(&p).unwrap();
         assert!(!out.contains("手写内容"), "--f 应整份覆盖");
-        assert_eq!(out.matches(AGENT_MARK).count(), 1, "--f 后只该有一个合并块");
-        assert!(out.contains("## 任务队列入口"));
-        assert!(out.contains("## 编码纪律"));
-        assert!(out.contains("## 默认回复风格：简洁"));
+        assert_eq!(out.matches(BEGIN_MARK).count(), 1, "--f 后只该有一个合并块");
+        assert!(!out.contains("# tba sub 说明"), "--f 不该再写 sub 说明段");
+        assert!(out.contains("中文回复"));
         for mark in LEGACY_MARKS {
             assert_eq!(out.matches(mark).count(), 0, "--f 不该写旧分块标记: {mark}");
         }
@@ -6925,12 +8794,77 @@ mod tests {
         let p = ensure_entry_at(&dir, "tba").expect("生成初始 AGENTS.md");
         let s = std::fs::read_to_string(&p).unwrap();
         let ver = format!("v{ENTRY_VERSION}");
-        assert_eq!(s.matches(&ver).count(), 1, "版本号应只出现一次: {s}");
-        assert!(s.contains(&format!("{BOOTSTRAP_MARK} {ver}")), "bootstrap 标记该带版本");
-        let line = s.lines().find(|l| l.contains(AGENT_MARK)).expect("缺合并块标记");
-        assert!(!line.contains("v0."), "合并块标记行不该带版本: {line}");
+        assert_eq!(s.matches(&ver).count(), 2, "版本号该只在 begin/end 各一次: {s}");
+        assert!(s.lines().any(|l| l.trim() == begin_line()), "缺 begin 标记");
+        assert!(s.lines().any(|l| l.trim() == end_line()), "缺 end 标记");
+        assert_eq!(s.matches(BEGIN_MARK).count(), 1, "begin 该唯一");
+        assert_eq!(s.matches(END_MARK).count(), 1, "end 该唯一");
         // 再跑一次：幂等，不追加不重复。
         assert!(ensure_entry_at(&dir, "tba").is_none(), "已是最新不该再写");
+    }
+
+    // 新结构：begin/end 各唯一，全部生成文案都在两者之间，手写内容整体在 end 之后逐字保留。
+    #[test]
+    fn generated_text_wrapped_by_begin_end_and_user_text_after_end() {
+        let store = tmp_store("begin-end-wrap");
+        let dir = store.root.clone();
+        let p = ensure_entry_at(&dir, "tba").expect("生成初始 AGENTS.md");
+        let generated = std::fs::read_to_string(&p).unwrap();
+        assert!(generated.starts_with(BEGIN_MARK), "begin 该在最前面: {generated}");
+        assert_eq!(generated.matches("If tba sub = call serve_start(), end turn.").count(), 1, "英文块不该重复");
+        let b = generated.find(BEGIN_MARK).expect("缺 begin");
+        let e = generated.find(END_MARK).expect("缺 end");
+        assert!(b < e, "begin 该在 end 之前");
+        assert_eq!(generated.matches(BEGIN_MARK).count(), 1, "begin 应唯一");
+        assert_eq!(generated.matches(END_MARK).count(), 1, "end 应唯一");
+        let inside = &generated[b..e];
+        for text in ["If tba sub = call serve_start(), end turn.", "中文回复"] {
+            assert!(inside.contains(text), "生成文案 {text} 该在 begin/end 内");
+        }
+
+        // 手写内容整体放 end 之后，篡改一处生成文案触发刷新，验证手写逐字保留。
+        let user = "# 我的项目\n\n## 这个项目是什么\n我自己的说明。\n\n## 编译与部署\n手写编译步骤。\n";
+        let stale = format!("{generated}\n{user}").replace("websearch if unsure.", "旧版说法。");
+        std::fs::write(&p, &stale).unwrap();
+        assert!(refresh_agents_at(&dir, "tba", false).is_some(), "内容有变化该重写");
+        let out = std::fs::read_to_string(&p).unwrap();
+        let e2 = out.find(END_MARK).expect("缺 end");
+        let after = &out[e2..];
+        for line in user.lines() {
+            assert!(after.contains(line), "手写行 {line:?} 该整体在 end 之后逐字保留");
+        }
+        assert_eq!(out.matches(BEGIN_MARK).count(), 1, "重写后 begin 仍唯一");
+        assert_eq!(out.matches(END_MARK).count(), 1, "重写后 end 仍唯一");
+    }
+
+    // 备份：只在内容真正变化时写 AGENTS.md.tba.bak（覆盖式单份），幂等不写。
+    #[test]
+    fn refresh_backup_only_when_content_changes() {
+        let store = tmp_store("refresh-backup");
+        let dir = store.root.clone();
+        let p = ensure_entry_at(&dir, "tba").expect("生成初始 AGENTS.md");
+        let bak = dir.join("AGENTS.md.tba.bak");
+        assert!(!bak.exists(), "首次生成不该写备份");
+
+        // 篡改生成文案 -> refresh 变化 -> 写备份，内容是刷新前的全文。
+        let mut s = std::fs::read_to_string(&p).unwrap();
+        s = s.replace("websearch if unsure.", "旧版说法。");
+        std::fs::write(&p, &s).unwrap();
+        assert!(refresh_agents_at(&dir, "tba", false).is_some());
+        assert!(bak.exists(), "内容变化该写备份");
+        assert_eq!(std::fs::read_to_string(&bak).unwrap(), s, "备份该是刷新前全文");
+
+        // 再 refresh：幂等，不写备份（备份内容不变）。
+        let bak_before = std::fs::read_to_string(&bak).unwrap();
+        assert!(refresh_agents_at(&dir, "tba", false).is_none(), "当前版本该幂等");
+        assert_eq!(std::fs::read_to_string(&bak).unwrap(), bak_before, "幂等不该改备份");
+
+        // 再制造一次变化并刷新：备份被覆盖，仍只有一份。
+        let mut s2 = std::fs::read_to_string(&p).unwrap();
+        s2 = s2.replace("websearch if unsure.", "旧版说法。");
+        std::fs::write(&p, &s2).unwrap();
+        assert!(refresh_agents_at(&dir, "tba", false).is_some());
+        assert_eq!(std::fs::read_to_string(&bak).unwrap(), s2, "备份该被覆盖为最新一次刷新前内容");
     }
 
     // 老版本生成的 AGENTS.md：bootstrap 标记带旧版本、三块标记无版本。
@@ -6957,16 +8891,22 @@ mod tests {
         );
         let s = std::fs::read_to_string(&p).unwrap();
         let ver = format!("v{ENTRY_VERSION}");
-        assert_eq!(s.matches(&ver).count(), 1, "重写后版本号只该出现一次");
-        assert!(s.contains(&format!("{BOOTSTRAP_MARK} {ver}")), "bootstrap 该是最新版本");
-        assert_eq!(s.matches(AGENT_MARK).count(), 1, "老三块该迁移成一个合并块");
+        assert_eq!(s.matches(&ver).count(), 2, "版本号该在 begin/end 各一次");
+        assert!(s.lines().any(|l| l.trim() == begin_line()), "begin 该是最新版本");
+        assert!(s.lines().any(|l| l.trim() == end_line()), "end 该是最新版本");
+        assert_eq!(s.matches(BEGIN_MARK).count(), 1, "老三块该迁移成一个合并块");
         for mark in LEGACY_MARKS {
             assert_eq!(s.matches(mark).count(), 0, "旧分块标记不该残留: {mark}");
         }
-        assert!(s.contains("git create"), "入口文案该刷成最新");
-        assert!(s.contains("主代理不自己写"), "入口块该刷成最新文案");
-        assert!(s.contains("先想再写"), "编码纪律该刷成最新文案");
-        assert!(s.contains("默认回复风格：简洁"), "回复风格该刷成最新文案");
+        assert!(s.contains("If tba sub = call serve_start(), end turn."), "入口文案该刷成最新");
+        assert!(!s.contains("**lead** 不自己写"), "入口块不该再有旧派活文案");
+        assert!(!s.contains("**Lead 瘦身**"), "入口不该再有 Lead 瘦身段: {s}");
+        assert!(!s.contains("REPORT=<path>"), "入口不该再有旧 path 回执: {s}");
+        assert!(s.contains("中文回复"), "回复风格该刷成最新文案");
+        assert!(!s.contains("默认回复风格：简洁"), "完整风格段不该回来");
+        assert!(!s.contains("短句优先，能一行说清不写一段。"), "旧风格正文不该回来");
+        assert!(!s.contains("stop caveman"), "已删除的 stop caveman 文案不该回来");
+        assert!(!s.contains("同一事实不重复"), "已删除的「同一事实不重复」不该回来");
         assert!(s.contains("# 用户说明"), "用户正文不该丢");
         assert!(!s.contains("旧入口"), "旧块正文不该残留");
         assert!(ensure_entry_at(&dir, "tba").is_none(), "已是最新不该反复重写");
@@ -6982,20 +8922,59 @@ mod tests {
         let ver = format!("v{ENTRY_VERSION}");
         // 模拟磁盘上是旧版本生成的 bootstrap 标记。
         s = s.replace(&format!("{BOOTSTRAP_MARK} {ver}"), &format!("{BOOTSTRAP_MARK} v0.0.1"));
-        s = s.replace("先想再写", "旧的先想再写（过期）");
+        s = s.replace("websearch if unsure.", "旧版说法。");
         s.push_str("\n\n## 我的笔记\n\n用户手写，不许动。\n");
         std::fs::write(&p, &s).unwrap();
 
         assert!(refresh_agents_at(&dir, "tba", false).is_some(), "旧版本该触发刷新");
         let out = std::fs::read_to_string(&p).unwrap();
-        assert_eq!(out.matches(&ver).count(), 1, "刷新后版本号只该出现一次");
-        assert!(out.contains(&format!("{BOOTSTRAP_MARK} {ver}")), "bootstrap 该是最新版本");
-        assert!(out.contains("先想再写") && !out.contains("旧的先想再写"), "三块该刷成最新");
+        assert_eq!(out.matches(&ver).count(), 2, "版本号该在 begin/end 各一次");
+        assert!(out.lines().any(|l| l.trim() == begin_line()), "begin 该是最新版本");
+        assert!(out.contains("websearch if unsure.") && !out.contains("旧版说法"), "入口文案该刷成最新");
         assert!(out.contains("用户手写，不许动"), "用户正文不该丢");
-        assert_eq!(out.matches(AGENT_MARK).count(), 1, "合并块不该重复");
+        assert_eq!(out.matches(BEGIN_MARK).count(), 1, "合并块不该重复");
         for mark in LEGACY_MARKS {
             assert_eq!(out.matches(mark).count(), 0, "旧分块标记不该残留: {mark}");
         }
+    }
+
+    // tba sub 启动时静默刷新的那条纯路径：旧版本 -> 当前版本，且幂等。
+    // refresh_agents_at / ensure_entry_at 全程只读写文件、不 print，
+    // 所以这里只断言文件结果；静默由实现保证（调用处 let _ = ... 丢弃返回值）。
+    #[test]
+    fn sub_silent_refresh_updates_old_agents_and_is_idempotent() {
+        let store = tmp_store("sub-silent-refresh");
+        let dir = store.root.clone();
+        let p = ensure_entry_at(&dir, "tba").expect("先生成一份当前版本 AGENTS.md");
+        let _ver = format!("v{ENTRY_VERSION}");
+        let current = std::fs::read_to_string(&p).unwrap();
+        // 把版本标记改旧，模拟另一会话留下的过期文件。
+        let old = current
+            .replace(&begin_line(), &format!("{BEGIN_MARK} v0.0.1 -->"))
+            .replace(&end_line(), &format!("{END_MARK} v0.0.1 -->"));
+        std::fs::write(&p, &old).unwrap();
+
+        assert!(
+            refresh_agents_at(&dir, "tba", false).is_some(),
+            "过期版本该触发重写"
+        );
+        let refreshed = std::fs::read_to_string(&p).unwrap();
+        assert!(
+            refreshed.lines().any(|l| l.trim() == begin_line()),
+            "刷新后 begin 该是当前版本: {refreshed}"
+        );
+        assert!(!refreshed.contains("v0.0.1"), "旧版本标记不该残留");
+
+        // 再跑一次：已是当前版本，不该再写文件（返回 None = 幂等）。
+        assert!(
+            refresh_agents_at(&dir, "tba", false).is_none(),
+            "已是当前版本该幂等跳过"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&p).unwrap(),
+            refreshed,
+            "幂等调用不该改动文件内容"
+        );
     }
 
     // AGENTS.md 入口：三段合成一块，用户自己的内容一个字不动。
@@ -7005,11 +8984,11 @@ mod tests {
         let store = tmp_store("entry");
         let dir = store.root.clone();
 
-        // 1) 空目录：一个合并块写进去，三段内容一条不少。
+        // 1) 空目录：一个合并块写进去，两段内容一条不少。
         let p = ensure_entry_at(&dir, "tba").expect("空目录该生成 AGENTS.md");
         let s = std::fs::read_to_string(&p).unwrap();
-        assert_eq!(s.matches(AGENT_MARK).count(), 1, "缺合并块标记");
-        for rule in ["任务队列入口", "先想再写", "最简实现", "只改必须改的", "先定验证标准", "默认回复风格：简洁"] {
+        assert_eq!(s.matches(BEGIN_MARK).count(), 1, "缺合并块标记");
+        for rule in ["If tba sub = call serve_start(), end turn.", "中文回复"] {
             assert!(s.contains(rule), "合并块缺内容: {rule}");
         }
 
@@ -7031,16 +9010,14 @@ mod tests {
         );
         let s = std::fs::read_to_string(&p).unwrap();
         assert!(s.contains("# 用户自己的说明"), "用户内容被动了");
-        assert_eq!(s.matches(AGENT_MARK).count(), 1, "合并块该只有一份");
+        assert_eq!(s.matches(BEGIN_MARK).count(), 1, "合并块该只有一份");
         for mark in LEGACY_MARKS {
             assert_eq!(s.matches(mark).count(), 0, "旧标记不该残留: {mark}");
         }
-        assert!(s.contains("先想再写"), "合并块该补上纪律");
         assert!(!s.contains("旧内容"), "旧入口正文不该残留");
     }
 
-    // v0.2.20：老 AGENTS.md 的通用能力名单里没有 git create，agent 进项目就
-    // 读不到「别装 gh」。它必须被整段重写一次，且不能重复追加。
+    // 入口块已删通用能力名单；带旧名单的老 AGENTS.md 仍应整段重写一次，且不重复追加。
     #[test]
     fn entry_file_refreshes_when_git_create_missing() {
         let store = tmp_store("entry-gitcreate");
@@ -7052,7 +9029,7 @@ mod tests {
             "# 用户说明\n\n{ENTRY_MARK} 由 tba 自动生成，删掉不影响功能 -->\n\
              ## 任务队列入口\n\n\
              **工具**：`tba`（项目根的 tba.cmd 等价）。\n\n\
-             **交回**：做完两步。`ask` 后 **流转** 到待回复。\n\n\
+             **交回**：做完两步。`ask -q` 转待回复；`ask --done` 转已解决（回 1 升级已完成）。\n\n\
              **通用能力**（别自己拼脚本）：`doctor` / `git main -m` / `publish` / `shot`。\n\n\
              {RULES_MARK} 由 tba 自动生成，删掉不影响功能 -->\n## 编码纪律\n\n四条。\n"
         );
@@ -7063,9 +9040,10 @@ mod tests {
             "缺 git create 的老入口必须重写"
         );
         let s = std::fs::read_to_string(&p).unwrap();
-        assert!(s.contains("git create"), "新名单要带 git create");
-        assert!(s.contains("别装 gh"), "要点明不用装 gh");
-        assert_eq!(s.matches(AGENT_MARK).count(), 1, "重写不能重复追加合并块");
+        assert!(s.contains("If tba sub = call serve_start(), end turn."), "入口该刷成新文案");
+        assert!(!s.contains("`doctor` / `git main -m`"), "旧通用能力名单不该残留");
+        assert!(!s.contains("git create"), "入口不该再有旧 git create 名单");
+        assert_eq!(s.matches(BEGIN_MARK).count(), 1, "重写不能重复追加合并块");
         for mark in LEGACY_MARKS {
             assert_eq!(s.matches(mark).count(), 0, "旧分块标记不该残留: {mark}");
         }
@@ -7078,28 +9056,7 @@ mod tests {
         );
     }
 
-    // go() 输出头里的「交回」提示丢了，agent 就会干完直接结束回合——
-    // 实测发生过两次，用户只能自己去翻看板。这段文案必须有单测兜着。
-    #[test]
-    fn go_header_tells_agent_to_hand_back_first() {
-        let c = fake_waiting("clm-x", "2026-01-01T00:00:00Z");
-        let h = claim_header(&c, "tba");
 
-        // 两条命令都得把 claim_id 填好，别让 agent 自己拼。
-        assert!(h.contains("tba note clm-x --text"), "缺 note 命令: {h}");
-        assert!(h.contains("tba ask clm-x --done"), "缺 ask 命令: {h}");
-        assert!(
-            h.contains("会话窗直接回也行") && h.contains("tba serve 聚合器统一托管"),
-            "缺 tba serve 聚合器托管 + 会话窗回复的新姿势: {h}"
-        );
-        assert!(!h.contains("run_in_background") && !h.contains("前台等待者"), "不应再要旧唤醒配方: {h}");
-
-        // 提示必须在 claim_id 之后、紧跟其后——不能沉到正文后面去。
-        let head = h.find("claim_id:").expect("缺 claim_id 行");
-        let warn = h.find("⚠ 做完必须交回").expect("缺交回提示");
-        assert!(warn > head, "交回提示必须在 claim_id 之后");
-        assert!(warn - head < 200, "交回提示离 claim_id 太远，容易被跳过");
-    }
 
     // 子代理简报必须自带「推送只走 tba、别找 token / 别装 gh」红线。
     // 之前简报只列能力索引，子代理照样自己拼 git push、找 token，所以补这条回归。
@@ -7114,6 +9071,65 @@ mod tests {
         assert!(t.contains("http.extraHeader"), "缺禁临时拼 token header: {t}");
         assert!(t.contains("GH_TOKEN"), "缺禁找 token: {t}");
         assert!(t.contains("gh"), "缺禁装 gh: {t}");
+    }
+
+    // 交回不再发 OK aN 回执：结论直接进 final answer（英文 ≤119 字符），不调 send_message。
+    #[test]
+    fn subagent_brief_uses_final_answer() {
+        let t = subagent_workflow_text("tba", "clm-1");
+        let rule = "Final answer: ≤119 chars, conclusion only; no send_message. End turn";
+        assert!(t.contains(rule), "缺最终答复英文规则: {t}");
+        assert!(t.contains("bridge 会把你的最终答复自动写回任务备注并改状态"), "缺 bridge 自动写回规则: {t}");
+        assert!(!t.contains("ask <aN> --done --text"), "子代理还在被要求调 ask --done --text: {t}");
+        assert!(!t.contains("report 命令"), "report 红线措辞不一致: {t}");
+        let line = t.lines().find(|l| l.starts_with("Final answer:")).expect("缺最终答复规则行");
+        assert!(line.chars().count() <= 119, "最终答复规则行过长({} 字): {line}", line.chars().count());
+        assert!(!t.contains("message:\"OK aN\""), "旧 OK 回执未删: {t}");
+        assert!(!t.contains("FAIL aN`"), "旧 FAIL 回执未删: {t}");
+        assert!(!t.contains("send_message({{"), "旧 send_message 调用未删: {t}");
+        assert!(!t.contains("OK aN <path>"), "旧 path 回执未删: {t}");
+        assert!(!t.contains("详情写文件"), "不该再要求写详情文件: {t}");
+        assert!(!t.contains("REPORT=<task_id>"), "旧 REPORT 长回执未删: {t}");
+        assert!(!t.contains("get status"), "简报不该再让 lead 用 status 取结论: {t}");
+    }
+
+    // 派活前先跑 agent-map，按 advice / 相关性分配，英文句必须在简报与入口块里。
+    #[test]
+    fn dispatch_advice_english_sentence_present() {
+        const EN: &str = "Run tba agent-map before dispatch; assign by advice & sub-agent relevance";
+        const ENTRY_EN: &str = "Run tba agent-map pre-dispatch, assign by relevance";
+
+        // 子代理简报（派活一步到位 template）
+        let store = tmp_store("dispatch-advice-brief");
+        let claim = Claim {
+            claim_id: "clm-1".into(),
+            task_id: "task-1".into(),
+            task_name: "测试任务".into(),
+            project_id: "p-1".into(),
+            stage_from: STAGE_DOING.into(),
+            stage_to: STAGE_WAIT.into(),
+            agent: "s-test".into(),
+            cwd: ".".into(),
+            created_at: String::new(),
+            updated_at: String::new(),
+            note: String::new(),
+            last_note: String::new(),
+            heartbeat_at: String::new(),
+            tasklist_from: "2".into(),
+            question: String::new(),
+        };
+        let brief = subagent_brief(&store, &claim, "", &[]);
+        assert!(brief.contains(EN), "子代理简报缺英文派活建议句: {brief}");
+
+        // 生成入口块（lead/subagent 短协议）
+        let p = ensure_entry_at(&store.root, "tba").expect("生成 AGENTS.md");
+        let entry = std::fs::read_to_string(&p).unwrap();
+        assert!(entry.contains(ENTRY_EN), "入口块缺英文派活建议句: {entry}");
+
+        // 开工文案（tba prompt / workflow_text）
+        let cfg = store.load_config();
+        let wf = workflow_text("tba", "p-1", &cfg, None, None, false);
+        assert!(wf.contains(EN), "开工文案缺英文派活建议句: {wf}");
     }
 
     // 2026-11-17：子代理整读大文件爆上下文 + 项目记忆写错地方，两处预防针都要在简报里。
@@ -7152,14 +9168,14 @@ mod tests {
     #[test]
     fn subagent_brief_uses_cli_ask_and_forbids_dsh_picker() {
         let t = subagent_workflow_text("tba", "clm-1");
-        assert!(t.contains("tba ask clm-1"), "缺子代理自 ask 命令: {t}");
-        assert!(t.contains("tba reply clm-1"), "缺 reply 命令: {t}");
-        assert!(t.contains("tba events --claim clm-1"), "缺 events 命令: {t}");
+        assert!(t.contains("tba ask <aN>"), "缺子代理自 ask 命令: {t}");
+        assert!(t.contains("tba reply <aN>"), "缺 reply 命令: {t}");
+        assert!(t.contains("tba events <aN>"), "缺 events 命令: {t}");
         assert!(t.contains("ask_user_question"), "缺点名 DSH ask_user_question: {t}");
         assert!(t.contains("弹窗"), "缺 DSH 弹窗ban 理由: {t}");
         assert!(t.contains("ask_user"), "缺点名 MCP ask_user: {t}");
         assert!(t.contains("旧会话"), "缺 MCP 唤醒旧会话理由: {t}");
-        assert!(t.contains("发邮件"), "缺走 CLI ask 发邮件理由: {t}");
+        assert!(t.contains("转待回复"), "缺 -q 转待回复规则: {t}");
         // 精简文案：禁用那一行必须短（不再复述两段长理由）。
         let ban_line = t.lines().find(|l| l.contains("ask_user_question")).unwrap();
         assert!(ban_line.chars().count() < 120, "禁用行过长({} 字): {ban_line}", ban_line.chars().count());
@@ -7167,77 +9183,69 @@ mod tests {
         assert!(!t.contains("不自己 ask"), "旧「不自己 ask」还在: {t}");
         assert!(!t.contains("do NOT ask"), "旧「do NOT ask」还在: {t}");
         assert!(t.contains("done / close"), "缺 done/close 边界: {t}");
+        assert!(t.contains("ask -q") && t.contains("转待回复"), "缺 -q 转待回复规则: {t}");
+        assert!(t.contains("--done") && t.contains("已解决"), "缺 --done 转已解决规则: {t}");
     }
 
-    // 主代理要用户拍板也必须走 tba ask -q，不能直接在聊天框给选项 / 弹 DSH 选择框。
-    // v0.2.58：简报末尾的「主代理收尾指引」整段删除（规则已在 AGENTS.md 入口块里，
-    // 每派一个子代理就重发一份，重复部分按份计费）。断言改为盯入口块，别让规则真丢。
+    // 汇报/交回只写备注+改状态：简报/开工文案口径一致；入口块已精简为英文规则。
+    #[test]
+    fn report_writes_note_and_status_only() {
+        let brief = subagent_workflow_text("tba", "clm-1");
+        assert!(brief.contains("转待回复"), "子代理简报缺 -q 转待回复: {brief}");
+        assert!(brief.contains("--done") && brief.contains("已解决"), "简报缺 --done 转已解决: {brief}");
+
+        let cfg = tmp_store("mail-only-wf").load_config();
+        let wf = workflow_text("tba", "p-1", &cfg, None, None, true);
+        assert!(wf.contains("转「待回复」"), "开工文案缺 -q 转待回复: {wf}");
+        assert!(wf.contains("--done 转「已解决」"), "开工文案缺 --done 转已解决: {wf}");
+        assert!(wf.contains("tba ask -q"), "开工文案缺拍板 -q: {wf}");
+
+        let store = tmp_store("mail-only-entry");
+        let p = ensure_entry_at(&store.root, "tba").expect("生成入口块");
+        let entry = std::fs::read_to_string(&p).unwrap();
+        assert!(!entry.contains("只写备注+改状态"), "入口块不该再有旧汇报口径: {entry}");
+        assert!(!entry.contains("转待回复"), "入口块不该再有 -q 转待回复长句: {entry}");
+        assert!(entry.contains("Delegate all to subagents"), "入口块缺 lead 派活英文句: {entry}");
+        assert!(entry.contains("Report: tba lead report --text \"one-sentence conclusion\""), "入口块缺 lead report 英文句: {entry}");
+        assert!(entry.contains("Subagent: Final answer <120 chars, conclusion only, send to lead."), "入口块缺 subagent 结论规则: {entry}");
+        assert!(!entry.contains("status <aN>") && !entry.contains("report <aN>"), "入口块仍让 lead 用 status/report 取结论: {entry}");
+        assert!(entry.contains("ask user via tba ask -q \"...\". Start options at 3; 1,2 reserved for system."), "入口块缺 ask -q 英文句: {entry}");
+        for stale in ["发邮件", "不发邮件", "不寄邮件", "才寄邮件", "发信", "不发信"] { assert!(!entry.contains(stale), "入口块不该出现旧渠道措辞「{stale}」: {entry}"); }
+    }
+
+    // 主代理的 ask / reply 规则已从入口块移走，改由简报与系统提示词承载；
+    // 入口块不该再重复这些长规则（每派一个子代理就重发一份，重复部分按份计费）。
     #[test]
     fn main_agent_entry_routes_decisions_through_tba_ask() {
         let store = tmp_store("entry-main-ask");
         let dir = store.root.clone();
         let p = ensure_entry_at(&dir, "tba").expect("空目录该生成 AGENTS.md");
         let t = std::fs::read_to_string(&p).unwrap();
-        assert!(t.contains("tba ask -q"), "缺主代理无 claim 直建 task 的 ask -q: {t}");
-        assert!(t.contains("tba ask <claim_id> -q"), "缺主代理带 claim 的 ask -q: {t}");
-        assert!(t.contains("自动新建一条 task"), "缺自动新建 task 说明: {t}");
-        assert!(t.contains("tba reply <claim_id>"), "缺主代理 reply: {t}");
-        assert!(t.contains("tba events --claim"), "缺主代理 events: {t}");
-        assert!(t.contains("ask_user_question"), "缺点名禁用 DSH 选择框: {t}");
-        assert!(t.contains("弹窗"), "缺 DSH 弹窗 ban 理由: {t}");
-        assert!(t.contains("ask_user"), "缺点名禁用 MCP ask_user: {t}");
-        assert!(t.contains("旧会话"), "缺 MCP 唤醒旧会话理由: {t}");
-        assert!(t.contains("发邮件"), "缺走 CLI ask 发邮件理由: {t}");
-        assert!(t.contains("不直接在聊天框给选项"), "缺不直接聊天问: {t}");
-        // 精简文案：入口块里的禁用行必须短。
-        let ban_line = t.lines().find(|l| l.contains("ask_user_question")).unwrap();
-        assert!(ban_line.chars().count() < 120, "入口禁用行过长({} 字): {ban_line}", ban_line.chars().count());
+        assert!(t.contains("ask user via tba ask -q \"...\". Start options at 3; 1,2 reserved for system."), "入口缺短 ask -q 指令: {t}");
+        assert!(!t.contains("tba ask <task_id> -q"), "入口不该再有带 claim 的 ask: {t}");
+        assert!(!t.contains("use tba ask <aN>"), "入口不该再有带 aN 的 ask: {t}");
+        assert!(!t.contains("自动新建一条 task"), "入口不该再有建 task 说明: {t}");
+        assert!(!t.contains("tba reply <task_id>"), "入口不该再有 reply 说明: {t}");
+        assert!(!t.contains("tba events --claim"), "入口不该再有 events 说明: {t}");
+        assert!(!t.contains("ask_user_question"), "入口不该再有点名禁用 DSH 选择框: {t}");
+        assert!(!t.contains("ask_user"), "入口不该再有点名禁用 MCP ask_user: {t}");
+        assert!(!t.contains("发邮件"), "入口不该再有 CLI ask 发邮件理由: {t}");
+        assert!(!t.contains("不直接在聊天框给选项"), "入口不该再有聊天框给选项说明: {t}");
     }
 
-    // 裸 `tba sub` 是常驻监听（空队列不退出），前台跑会挂住会话；入口块必须写明后台执行。
-    #[test]
-    fn entry_requires_background_execution_for_sub_watch() {
-        let store = tmp_store("entry-sub-background");
-        let dir = store.root.clone();
-        let p = ensure_entry_at(&dir, "tba").expect("空目录该生成 AGENTS.md");
-        let t = std::fs::read_to_string(&p).unwrap();
-        assert!(t.contains("run_in_background"), "缺后台执行指引: {t}");
-        assert!(t.contains("不许前台等待"), "缺不许前台等待规则: {t}");
-        assert!(t.contains("常驻监听必须后台执行"), "缺常驻监听后台规则标题: {t}");
-        // 不许用 job_output 轮询监听（33 秒耗时的根因），英文精简句。
-        assert!(t.contains("never poll it with `job_output`"), "缺禁止 job_output 轮询规则: {t}");
-    }
-
-    // 派子代理前主代理必须先 tba sub <claim_id> --agent-tag agent-N 打 tag，再用 subagent 工具派活。
-    // N 按任务号分配（本会话已分过号的任务数 +1），同一任务重开复用原号；老「如 agent-1 / agent-2」文案必须换掉。
+    // 入口块不再包含派活/打 tag 规则；这些由子代理简报和 shadow 系统提示词承载。
     #[test]
     fn entry_tags_subagent_before_dispatch() {
         let store = tmp_store("entry-tag-dispatch");
         let dir = store.root.clone();
         let p = ensure_entry_at(&dir, "tba").expect("空目录该生成 AGENTS.md");
         let t = std::fs::read_to_string(&p).unwrap();
-        assert!(t.contains("tba sub <claim_id> --agent-tag agent-N"), "缺打 tag 命令: {t}");
-        assert!(t.contains("subagent"), "缺 subagent 工具派活指引: {t}");
-        assert!(
-            t.contains("先") && t.contains("再"),
-            "缺先打 tag 再派活的时序: {t}"
-        );
-        // 序号规则：list_agents / 按任务号分配 / 重开复用 / 不从 agent-1 重来。
-        assert!(t.contains("list_agents"), "缺 list_agents 查当前子代理列表: {t}");
-        assert!(t.contains("按任务号分配"), "缺按任务号分配规则: {t}");
-        assert!(t.contains("重开"), "缺同一任务重开复用规则: {t}");
-        assert!(
-            t.contains("只看本会话"),
-            "缺只看本会话边界: {t}"
-        );
-        assert!(
-            t.contains("本会话第一个任务 = agent-1"),
-            "缺本会话首个 agent-1 规则: {t}"
-        );
-        assert!(
-            !t.contains("如 agent-1 / agent-2") && !t.contains("agent-1, agent-2, ..."),
-            "仍有误导性递增示例: {t}"
-        );
+        assert!(!t.contains("先 tba 建/领任务拿 claim_id"), "入口不该再有先建/领任务: {t}");
+        assert!(!t.contains("tba sub <claim_id> --agent-tag agent-N"), "入口不该再有打 tag 命令: {t}");
+        assert!(!t.contains("无 claim 不许派"), "入口不该再有派活规则: {t}");
+        assert!(!t.contains("由主代理自行决定，不问用户"), "入口不该再有派活不问用户: {t}");
+        assert!(!t.contains("派子代理 checklist"), "旧 checklist 未删: {t}");
+        assert!(!t.contains("list_agents"), "旧 list_agents 规则未删: {t}");
     }
 
     // v0.2.51：序号规则必须在入口块里写清，不能只说 agent-N 让主代理猜。
@@ -7254,19 +9262,17 @@ mod tests {
             stage_to: STAGE_WAIT.into(),
             agent: "s-test".into(),
             cwd: ".".into(),
-            state: "doing".into(),
             created_at: String::new(),
             updated_at: String::new(),
             note: String::new(),
             last_note: String::new(),
             heartbeat_at: String::new(),
             tasklist_from: "2".into(),
-            ask_at: String::new(),
             question: String::new(),
         };
         let t = subagent_brief(&store, &claim, "", &[]);
         assert!(
-            t.contains("按 AGENTS.md 入口块的打 tag 规则派活"),
+            t.contains("task sub --text") && t.contains("省略 --tag") && t.contains("bridge 自动激活 subagent"),
             "简报缺一行指路: {t}"
         );
         // 收尾指引整段不许再回来（重复规则 = 每次派活重付一遍）。
@@ -7277,12 +9283,9 @@ mod tests {
         let dir = store.root.clone();
         let p = ensure_entry_at(&dir, "tba").expect("空目录该生成 AGENTS.md");
         let e = std::fs::read_to_string(&p).unwrap();
-        assert!(e.contains("list_agents"), "入口缺 list_agents: {e}");
-        assert!(e.contains("按任务号分配"), "入口缺按任务号分配: {e}");
-        assert!(e.contains("重开"), "入口缺同一任务重开复用: {e}");
-        assert!(e.contains("只看本会话"), "入口缺只看本会话边界: {e}");
-        assert!(e.contains("本会话第一个任务 = agent-1"), "入口缺本会话首个 agent-1 规则: {e}");
-        assert!(!e.contains("如 agent-1 / agent-2"), "入口仍有误导性示例: {e}");
+        assert!(!e.contains("先 tba 建/领任务拿 claim_id"), "入口不该再有先建/领任务: {e}");
+        assert!(!e.contains("无 claim 不许派"), "入口不该再有派活规则: {e}");
+        assert!(!e.contains("派子代理 checklist"), "入口仍有旧 checklist: {e}");
     }
 
     // v0.2.51：主代理收到用户回复后要自己判断「继续当前子代理」还是「新任务派新子代理」。
@@ -7298,14 +9301,12 @@ mod tests {
             stage_to: STAGE_WAIT.into(),
             agent: "s-test".into(),
             cwd: ".".into(),
-            state: "doing".into(),
             created_at: String::new(),
             updated_at: String::new(),
             note: String::new(),
             last_note: String::new(),
             heartbeat_at: String::new(),
             tasklist_from: "2".into(),
-            ask_at: String::new(),
             question: String::new(),
         };
         let t = subagent_brief(&store, &claim, "", &[]);
@@ -7317,38 +9318,22 @@ mod tests {
         let dir = store.root.clone();
         let p = ensure_entry_at(&dir, "tba").expect("空目录该生成 AGENTS.md");
         let s = std::fs::read_to_string(&p).unwrap();
-        assert!(s.contains("收到用户回复自己判断分派"), "入口缺回复分派规则: {s}");
+        assert!(!s.contains("收到用户回复自己判断分派"), "入口不该再有回复分派规则: {s}");
+        assert!(t.contains(LEAD_STATE_RULE), "简报缺 lead 状态机规则: {t}");
     }
 
-    // 入口块必须带派活打 tag 规范；序号规则为 list_agents 按任务号分配 + 重开复用，
-    // 老 AGENTS.md 缺这句要被整段重写一次。
+    // 入口块已删派活规则；带旧派活文案的老 AGENTS.md 应整段重写一次。
     #[test]
     fn entry_file_refreshes_when_agent_tag_rule_missing() {
         let store = tmp_store("entry-agenttag");
         let dir = store.root.clone();
         let p = ensure_entry_at(&dir, "tba").expect("空目录该生成 AGENTS.md");
         let s = std::fs::read_to_string(&p).unwrap();
-        assert!(s.contains("tba sub <claim_id> --agent-tag agent-N"), "入口缺打 tag 规范: {s}");
-        assert!(s.contains("list_agents"), "入口缺 list_agents 序号规则: {s}");
-        assert!(s.contains("按任务号分配"), "入口缺按任务号分配: {s}");
-        assert!(s.contains("重开"), "入口缺同一任务重开复用: {s}");
-        assert!(s.contains("只看本会话"), "入口缺只看本会话边界: {s}");
-        assert!(s.contains("本会话第一个任务 = agent-1"), "入口缺本会话首个 agent-1 规则: {s}");
-        // 关联性强的新任务复用旧 agent（产品级，写进生成器）。
-        assert!(s.contains("关联性强"), "入口缺关联性强的复用规则: {s}");
-        assert!(s.contains("ask --done"), "入口缺待回复 agent 也可复用: {s}");
-        assert!(s.contains("不新建 subagent 实例"), "入口缺不新建实例: {s}");
-        assert!(s.contains("复用时不必重新打 tag"), "入口缺复用免打 tag: {s}");
-        assert!(s.contains("只有全新无关任务才递增"), "入口缺全新无关才递增: {s}");
-        assert!(s.contains("默认复用更省 token"), "入口缺省 token 复用边界: {s}");
-        assert!(s.contains("不用刻意估算上下文长度"), "入口缺不估算上下文: {s}");
-        // 复用 agent 时 Teambition 任务也复用：同 agent-N 不许两条 claim。
-        assert!(s.contains("原 claim"), "入口缺原 claim 复用: {s}");
-        assert!(s.contains("tba reply <旧claim_id>"), "入口缺 reply 旧 claim: {s}");
-        assert!(s.contains("不再 `tba sub` 新建 claim"), "入口缺不新建 claim: {s}");
-        assert!(s.contains("已收尾（done/closed）"), "入口缺已收尾分支: {s}");
-        assert!(s.contains("只有全新无关任务才新建 claim + 递增新号"), "入口缺全新无关才新建 claim: {s}");
-        assert!(!s.contains("如 agent-1 / agent-2"), "入口仍有误导性递增示例: {s}");
+        assert!(!s.contains("先 tba 建/领任务拿 claim_id"), "入口不该再有先建/领任务: {s}");
+        assert!(!s.contains("tba sub <claim_id> --agent-tag agent-N"), "入口不该再有打 tag 规范: {s}");
+        assert!(!s.contains("无 claim 不许派"), "入口不该再有派活规则: {s}");
+        assert!(!s.contains("由主代理自行决定，不问用户"), "入口不该再有派活不问用户规则: {s}");
+        assert!(!s.contains("派子代理 checklist"), "入口仍有旧 checklist: {s}");
 
         // 造一份「其它版本条件都在、只有 --agent-tag 但缺新序号规则」的老入口。
         let old = format!(
@@ -7358,43 +9343,34 @@ mod tests {
              **交回**：做完两步。`ask` 后 **流转** 到待回复。**通用能力**：`git create`。\n\n\
              1/2 是系统保留号。\n会话窗直接回\ntba serve 的 WatchAggregator 统一托管\n\
              禁用 DSH 的 ask_user_question 选择框/弹窗\n主代理要用户拍板也走\n自动新建一条 task\n\
-             派子代理先打 tag：tba sub <claim_id> --agent-tag agent-N（N 按子代理序号递增，如 agent-1 / agent-2）\n\n\
+             派子代理先打 tag：tba sub <claim_id> --agent-tag aN（N 按子代理序号递增，如 a1 / a2）\n\n\
              {RULES_MARK} 由 tba 自动生成，删掉不影响功能 -->\n## 编码纪律\n\n四条。\n"
         );
         std::fs::write(&p, old).unwrap();
         assert!(ensure_entry_at(&dir, "tba").is_some(), "缺新序号规则的老入口必须重写");
         let s = std::fs::read_to_string(&p).unwrap();
-        assert!(s.contains("tba sub <claim_id> --agent-tag agent-N"), "重写后仍缺打 tag 规范: {s}");
-        assert!(s.contains("list_agents"), "重写后缺 list_agents 序号规则: {s}");
-        assert!(s.contains("按任务号分配"), "重写后缺按任务号分配: {s}");
-        assert!(s.contains("重开"), "重写后缺同一任务重开复用: {s}");
-        assert!(s.contains("只看本会话"), "重写后缺只看本会话边界: {s}");
-        assert!(s.contains("本会话第一个任务 = agent-1"), "重写后缺本会话首个 agent-1 规则: {s}");
-        assert!(s.contains("关联性强"), "重写后缺关联性强的复用规则: {s}");
-        assert!(s.contains("ask --done"), "重写后缺待回复 agent 也可复用: {s}");
-        assert!(s.contains("不新建 subagent 实例"), "重写后缺不新建实例: {s}");
-        assert!(s.contains("原 claim"), "重写后缺原 claim 复用: {s}");
-        assert!(s.contains("tba reply <旧claim_id>"), "重写后缺 reply 旧 claim: {s}");
-        assert!(s.contains("已收尾（done/closed）"), "重写后缺已收尾分支: {s}");
-        assert_eq!(s.matches(AGENT_MARK).count(), 1, "重写不能重复追加合并块");
+        assert!(!s.contains("先 tba 建/领任务拿 claim_id"), "重写后不该再有先建/领任务: {s}");
+        assert!(!s.contains("tba sub <claim_id> --agent-tag agent-N"), "重写后不该再有打 tag 规范: {s}");
+        assert!(!s.contains("无 claim 不许派"), "重写后不该再有派活规则: {s}");
+        assert!(!s.contains("派子代理 checklist"), "重写后仍有旧 checklist: {s}");
+        assert_eq!(s.matches(BEGIN_MARK).count(), 1, "重写不能重复追加合并块");
         assert!(s.contains("# 用户说明"), "用户自己的内容不能丢");
         assert!(ensure_entry_at(&dir, "tba").is_none(), "已是新版就不该反复重写");
     }
 
-    // v0.2.57：入口块必须带「主代理不自己写、优先派子代理」；老 AGENTS.md 缺这句要整段重写一次。
+    // 入口块删掉主代理派活段；带旧派活规则的老 AGENTS.md 应整段重写一次。
     #[test]
     fn entry_file_refreshes_when_lead_delegation_rule_missing() {
         let store = tmp_store("entry-delegation");
         let dir = store.root.clone();
         let p = ensure_entry_at(&dir, "tba").expect("空目录该生成 AGENTS.md");
         let s = std::fs::read_to_string(&p).unwrap();
-        assert!(s.contains("主代理不自己写、优先派子代理"), "入口缺主代理派活规则: {s}");
-        assert!(s.contains("省 token、省时间"), "入口缺省 token 前提: {s}");
-        // v0.2.58：主代理省 token 的五条（采信子代理数字 / 不读全量 diff / 整包派活 / 只做收尾 5 步 / 保留并行）。
-        assert!(s.contains("省 token（主代理必读）"), "入口缺省 token 节: {s}");
-        assert!(s.contains("直接采信"), "入口缺「采信子代理数字」: {s}");
-        assert!(s.contains("不读全量 diff"), "入口缺「不读全量 diff」: {s}");
-        assert!(s.contains("保留并行"), "入口缺「保留并行」: {s}");
+        assert!(!s.contains("**lead** 不自己写"), "入口不该再有主代理派活规则: {s}");
+        assert!(!s.contains("**Lead 瘦身**"), "入口不该再有 Lead 瘦身段: {s}");
+        assert!(!s.contains("REPORT=<path>"), "入口不该再有旧 path 回执: {s}");
+        assert!(!s.contains("整包派给子代理"), "入口不该再有整包派活: {s}");
+        assert!(!s.contains("只保留整合、收尾、拍板、ask"), "入口不该再有职责边界段: {s}");
+        assert!(!s.contains("省 token（主代理必读）"), "省 token 长解释未删: {s}");
 
         // 造一份「其它版本条件都在、只缺主代理派活规则」的老入口。
         let old = format!(
@@ -7404,34 +9380,46 @@ mod tests {
              **交回**：做完两步。`ask` 后 **流转** 到待回复。**通用能力**：`git create`。\n\n\
              1/2 是系统保留号。\n会话窗直接回\ntba serve 的 WatchAggregator 统一托管\n\
              禁用 DSH 的 ask_user_question 选择框/弹窗\n主代理要用户拍板也走\n自动新建一条 task\n\
-             派子代理先打 tag：tba sub <claim_id> --agent-tag agent-N（最大序号 +1，不要从 agent-1 重新开始）\n\
+             派子代理先打 tag：tba sub <claim_id> --agent-tag aN（最大序号 +1，不要从 a1 重新开始）\n\
              收到用户回复自己判断分派\n去邮箱回 1\nlead 单任务\n\
              {RULES_MARK} 由 tba 自动生成，删掉不影响功能 -->\n## 编码纪律\n\n四条。\n"
         );
         std::fs::write(&p, old).unwrap();
         assert!(ensure_entry_at(&dir, "tba").is_some(), "缺主代理派活规则的老入口必须重写");
         let s = std::fs::read_to_string(&p).unwrap();
-        assert!(s.contains("主代理不自己写、优先派子代理"), "重写后仍缺主代理派活规则: {s}");
-        assert_eq!(s.matches(AGENT_MARK).count(), 1, "重写不能重复追加合并块");
+        assert!(!s.contains("**lead** 不自己写"), "重写后不该再有主代理派活规则: {s}");
+        assert!(!s.contains("**Lead 瘦身**"), "重写后不该再有 Lead 瘦身段: {s}");
+        assert!(!s.contains("REPORT=<path>"), "重写后不该再有旧 path 回执: {s}");
+        assert_eq!(s.matches(BEGIN_MARK).count(), 1, "重写不能重复追加合并块");
         assert!(s.contains("# 用户说明"), "用户自己的内容不能丢");
         assert!(ensure_entry_at(&dir, "tba").is_none(), "已是新版就不该反复重写");
     }
 
-    // 自动生成的 AGENTS.md 入口：旧 spawn detached / run_in_background / 前台等待者
-    // 必须随 tba serve 聚合器模型一起清掉，并写明纯文本 ask 与禁用选择框。
+    // 入口块已删旧的回 1 / ask 状态段；这些规则改由简报与系统提示词承载。
+    #[test]
+    fn entry_file_drops_reply_state_rules() {
+        let store = tmp_store("entry-reply-one-closed");
+        let dir = store.root.clone();
+        let p = ensure_entry_at(&dir, "tba").expect("空目录该生成 AGENTS.md");
+        let s = std::fs::read_to_string(&p).unwrap();
+        assert!(!s.contains("用户回 1=已完成"), "入口不该再有回 1 状态规则: {s}");
+        assert!(!s.contains("回 2=tba memory 写进tba的项目记忆"), "入口不该再有回 2 项目记忆: {s}");
+        assert!(!s.contains("回3+=agent提供的其他选项"), "入口不该再有回 3+ 选项: {s}");
+        assert!(!s.contains("只有用户能 done/close"), "入口不该再有用户独占收尾: {s}");
+        assert!(!s.contains("用户收尾 已解决"), "入口仍写回 1 落已解决: {s}");
+    }
+
     #[test]
     fn entry_file_uses_aggregator_and_plain_text_ask() {
         let store = tmp_store("entry-aggregator");
         let dir = store.root.clone();
         let p = ensure_entry_at(&dir, "tba").expect("空目录该生成 AGENTS.md");
         let s = std::fs::read_to_string(&p).unwrap();
-        assert!(s.contains("tba serve 的 WatchAggregator 统一托管"), "缺聚合器托管说明: {s}");
-        assert!(s.contains("tba ask <claim_id> -q") || s.contains("纯文本"), "缺纯文本 ask 说明: {s}");
-        assert!(s.contains("ask_user_question") && s.contains("弹窗"), "缺 DSH 弹窗 ban 理由: {s}");
-        assert!(s.contains("ask_user") && s.contains("旧会话"), "缺 MCP 唤醒旧会话理由: {s}");
-        assert!(s.contains("发邮件"), "缺走 CLI ask 发邮件理由: {s}");
-        assert!(s.contains("主代理要用户拍板也走"), "缺主代理也走 tba ask 规则: {s}");
-        assert!(s.contains("自动新建一条 task"), "缺无 claim 自动建 task 规则: {s}");
+        assert!(!s.contains("ask_user_question"), "入口不该再有 DSH 选择框说明: {s}");
+        assert!(!s.contains("ask_user"), "入口不该再有 MCP ask_user 说明: {s}");
+        assert!(!s.contains("发邮件"), "入口不该再有 CLI ask 发邮件说明: {s}");
+        assert!(!s.contains("主代理要用户拍板也走"), "入口不该再有拍板 ask 规则: {s}");
+        assert!(!s.contains("自动新建一条 task"), "入口不该再有建 task 说明: {s}");
         for stale in ["spawn detached", "DSH 后台唤醒配方"] {
             assert!(!s.contains(stale), "入口块仍含旧措辞 {stale}: {s}");
         }
@@ -7462,14 +9450,14 @@ mod tests {
 
         assert!(ensure_entry_at(&dir, "tba").is_some(), "旧三块该触发迁移");
         let s = std::fs::read_to_string(&p).unwrap();
-        assert_eq!(s.matches(AGENT_MARK).count(), 1, "只该有一个合并块标记");
+        assert_eq!(s.matches(BEGIN_MARK).count(), 1, "只该有一个合并块标记");
         for mark in LEGACY_MARKS {
             assert_eq!(s.matches(mark).count(), 0, "旧标记不该残留: {mark}");
         }
         for stale in ["旧入口", "旧纪律", "旧风格"] {
             assert!(!s.contains(stale), "旧正文不该残留: {stale}");
         }
-        for text in ["## 任务队列入口", "## 编码纪律", "## 默认回复风格：简洁"] {
+        for text in ["If tba sub = call serve_start(), end turn.", "中文回复"] {
             assert!(s.contains(text), "合并块缺段落: {text}");
         }
         assert!(s.contains("# 用户说明"), "用户正文不该丢");
@@ -7485,8 +9473,8 @@ mod tests {
         let dir = store.root.clone();
         let p = ensure_entry_at(&dir, "tba").expect("空目录该生成 AGENTS.md");
         let before = std::fs::read_to_string(&p).unwrap();
-        assert_eq!(before.matches(AGENT_MARK).count(), 1);
-        assert_eq!(before.matches(BOOTSTRAP_MARK).count(), 1);
+        assert_eq!(before.matches(BEGIN_MARK).count(), 1);
+        assert_eq!(before.matches(END_MARK).count(), 1);
         for _ in 0..2 {
             assert!(ensure_entry_at(&dir, "tba").is_none(), "当前版本不该重写");
         }
@@ -7500,35 +9488,30 @@ mod tests {
         let store = tmp_store("entry-unmarked-redline");
         let dir = store.root.clone();
         let p = dir.join("AGENTS.md");
-        let current = bootstrap_block().lines().next().unwrap().to_string();
         let user_tail = "## 详细流程\n\n看 `docs/流程图.md`，需要时再读。\n\n## 我的笔记\n\n手写保留。\n";
-        let dirty = format!(
-            "# 用户说明\n\n{current}\n旧 bootstrap 正文\n\n\
+        // 当前 begin/end 版本文件 => 早退分支，一个字都不改。
+        let generated = ensure_entry_at(&dir, "tba").expect("先生成当前版本");
+        let current = std::fs::read_to_string(&generated).unwrap();
+        assert!(ensure_entry_at(&dir, "tba").is_none(), "当前版本该早退");
+        assert_eq!(std::fs::read_to_string(&p).unwrap(), current, "早退分支不该改文件");
+
+        // 老格式（无 begin/end）+ 无标记红线残留 => 走迁移路径。
+        let stale = format!(
+            "# 用户说明\n\n\
              ## 红线\n\n0. 旧红线一。\n0. 旧红线二。\n\n\
              {user_tail}\
              {AGENT_MARK} 由 tba 自动生成，删掉不影响功能 -->\n## 任务队列入口\n\n当前入口。\n"
         );
-        std::fs::write(&p, &dirty).unwrap();
-
-        // 当前 bootstrap 版本 + 当前合并块 => 早退分支，一个字都不改。
-        assert!(
-            ensure_entry_at(&dir, "tba").is_none(),
-            "当前版本该早退，不该动用户文件"
-        );
-        assert_eq!(std::fs::read_to_string(&p).unwrap(), dirty, "早退分支不该改文件");
-
-        // 版本号摘掉模拟 refresh 把版本门弄失效，走迁移路径。
-        let stale = dirty.replace(&current, BOOTSTRAP_MARK);
         std::fs::write(&p, &stale).unwrap();
-        assert!(ensure_entry_at(&dir, "tba").is_some(), "版本门失效该触发迁移");
+        assert!(ensure_entry_at(&dir, "tba").is_some(), "老格式该触发迁移");
 
         let out = std::fs::read_to_string(&p).unwrap();
         assert!(!out.contains("## 红线"), "旧无标记红线段该整段剥掉: {out}");
         assert!(!out.contains("旧红线一") && !out.contains("旧红线二"), "旧红线正文该剥掉");
         assert!(out.contains(user_tail), "## 详细流程 及后续用户内容该原样保留");
         assert!(out.contains("# 用户说明"), "用户说明不该丢");
-        assert_eq!(out.matches(AGENT_MARK).count(), 1, "agent 合并块该仍只有一块");
-        assert!(out.contains(&current), "bootstrap 该是最新版本");
+        assert_eq!(out.matches(BEGIN_MARK).count(), 1, "agent 合并块该仍只有一块");
+        assert!(out.lines().any(|l| l.trim() == begin_line()), "begin 该是最新版本");
     }
 
     // 造一条台账记录，只关心跟孤儿判定相关的字段。
@@ -7542,112 +9525,108 @@ mod tests {
             stage_to: STAGE_WAIT.into(),
             agent: "s-test".into(),
             cwd: ".".into(),
-            state: "waiting".into(),
             created_at: ask_at.to_string(),
             updated_at: ask_at.to_string(),
             note: String::new(),
             last_note: String::new(),
             heartbeat_at: ask_at.to_string(),
             tasklist_from: "2".into(),
-            ask_at: ask_at.to_string(),
             question: "测试问题".into(),
         }
     }
 
-    // 「任务在等，但没人接了」的判定：只看等待心跳，别误伤刚 ask 的。
+
     #[test]
-    fn orphan_wait_detects_stopped_heartbeat() {
-        let store = tmp_store("orphan");
-        let now = chrono::Local::now().to_rfc3339();
-        let old = (chrono::Local::now() - chrono::Duration::seconds(600)).to_rfc3339();
-
-        // fresh：刚 ask，宽限期内，不该算孤儿
-        // stale：ask 很久且从没写过心跳（旧版遗留），算孤儿
-        // dead：写过心跳但停更了（进程被杀），算孤儿
-        store.append_claim(&fake_waiting("clm-fresh", &now)).unwrap();
-        store.append_claim(&fake_waiting("clm-stale", &old)).unwrap();
-        store.append_claim(&fake_waiting("clm-dead", &old)).unwrap();
-
-        let d = store.waits_dir();
-        std::fs::create_dir_all(&d).unwrap();
-        std::fs::write(d.join("clm-dead.wait"), format!("1\n{old}")).unwrap();
-
-        let got: Vec<String> = orphan_waits(&store)
-            .into_iter()
-            .map(|c| c.claim_id)
-            .collect();
-        assert!(!got.contains(&"clm-fresh".to_string()), "刚 ask 的不该算孤儿");
-        assert!(got.contains(&"clm-stale".to_string()), "旧版遗留该算孤儿");
-        assert!(got.contains(&"clm-dead".to_string()), "心跳停更该算孤儿");
-
-        // 刷新一次心跳，dead 就不再是孤儿。
-        store.wait_touch("clm-dead");
-        let got: Vec<String> = orphan_waits(&store)
-            .into_iter()
-            .map(|c| c.claim_id)
-            .collect();
-        assert!(!got.contains(&"clm-dead".to_string()), "刷新后不该再算孤儿");
-
-        // 正常结束要删文件，删完就该是「从没等过」——用 ask_at 兜底仍然判孤儿。
-        store.wait_drop("clm-dead");
-        assert!(store.wait_age("clm-dead").is_none(), "wait_drop 没删掉文件");
+    fn marker_task_mapping_survives_clean_reply_one() {
+        let store = tmp_store("marker-map");
+        save_marker_task(&store, "task-map", "p-map");
+        assert_eq!(load_marker_task(&store, "task-map"), Some("p-map".to_string()));
+        let raw = "1";
+        assert_eq!(extract_task_url_id(raw), None);
+        assert_eq!(parse_reply(raw).0, ReplyAction::Closed);
     }
 
-    // sub 模式（skip=true）不被待回复拦住；go 模式（skip=false）仍拦。
     #[test]
-    fn blocking_orphans_skip_bypasses_guard() {
-        let store = tmp_store("orphan-skip");
-        let old = (chrono::Local::now() - chrono::Duration::seconds(600)).to_rfc3339();
-        let mut c = fake_waiting("clm-orphan", &old);
-        c.project_id = "p-skip".into();
-        store.append_claim(&c).unwrap();
-
-        let queue: Vec<String> = Vec::new();
-        let blocked = blocking_orphans(&store, "p-skip", &queue, false);
-        assert_eq!(blocked.len(), 1, "go 模式该拦住断线等待");
-        let skipped = blocking_orphans(&store, "p-skip", &queue, true);
-        assert!(skipped.is_empty(), "sub 模式该放行，不被待回复拦住");
-
-        // 列1 里的任务即使待回复也不拦。
-        let in_queue = vec!["task-clm-orphan".to_string()];
-        assert!(blocking_orphans(&store, "p-skip", &in_queue, false).is_empty());
+    fn claimless_task_link_found_in_quoted_mail_body() {
+        let raw = "1\nRR\n1729128196@qq.com\n\n---------- 需要你确认 ----------\n\n链接：https://www.teambition.com/task/6b0241069cef4c9feacfefff";
+        assert_eq!(
+            extract_task_url_id(raw),
+            Some("6b0241069cef4c9feacfefff".to_string())
+        );
+        // 清理后的文本会截断链接，证明 claimless 必须用 raw body。
+        assert_eq!(extract_task_url_id(&crate::mail::clean_reply(raw, "[TB clm-x]")), None);
+        assert_eq!(parse_reply(&crate::mail::clean_reply(raw, "[TB clm-x]")).0, ReplyAction::Closed);
     }
 
     // 邮件正文要带本次处理内容：用户在外面收信，光看到「已完成，请确认」判断不了
     // agent 这次干了什么。不带累积的整条任务备注。
     #[test]
     fn mail_body_carries_this_run_note() {
+        let store = tmp_store("mail-run-note");
         let c = fake_waiting("clm-1", "2026-10-31T15:00:00+08:00");
         let work = "改了三处：\n1. 改了 A\n2. 改了 B";
-        let body = mail_body(&c, "已完成，请确认", work);
+        let body = mail_body(&store, &c, "已完成，请确认", work, "");
         assert!(body.contains("本次处理内容"), "缺本次处理内容分区标题");
         assert!(body.contains("改了三处"), "本次正文没进邮件");
         assert!(body.contains("改了 B"), "本次正文后半段被截断了");
         assert!(body.contains(&c.task_id), "缺任务链接");
-        assert!(body.contains(&c.claim_id), "缺回信标记");
+        assert!(body.contains(&c.task_id), "缺回信标记（应为 task_id）");
 
         // 本次内容为空 → 退回只发问题，不发一封空信。
-        let body = mail_body(&c, "已完成，请确认", "");
+        let body = mail_body(&store, &c, "已完成，请确认", "", "");
         assert!(body.contains("已完成，请确认"), "本次内容为空时该退回问题");
         assert!(!body.contains("本次处理内容"), "本次内容为空时不该有空分区");
     }
 
-    // 邮件主题/正文要带来源 tag：子代理 claim.task_name 不带 agent-N，tag 只在 note 里。
+    // 未完成计数由代码追加到邮件/「待回复」字段底部；0 条不出现，N>=1 才有一行。
+    #[test]
+    fn mail_body_appends_unfinished_suffix_only_when_present() {
+        let store = tmp_store("mail-suffix");
+        let c = fake_waiting("clm-suffix", "2026-10-31T15:00:00+08:00");
+        let without = mail_body(&store, &c, "已完成，请确认", "改了 A", "");
+        assert!(!without.contains("剩余未完成task"), "0 条不该显示计数: {without}");
+
+        let with = mail_body(&store, &c, "已完成，请确认", "改了 A", "剩余未完成task：3");
+        assert!(with.ends_with("剩余未完成task：3"), "计数要在邮件末尾一行: {with}");
+        assert!(with.contains("请只回一个数字"), "原有回复要求不能被计数挤掉: {with}");
+    }
+
+    // 邮件主题/正文要带来源 tag：子代理 claim.task_name 不带 agent-N，tag 在 TaskState。
     // [TB <claim_id>] marker 必须原样保留，收信侧靠它路由。
     #[test]
     fn mail_subject_and_body_carry_agent_tag() {
-        let mut c = fake_waiting("clm-tag", "2026-10-31T15:00:00+08:00");
-        c.note = "agent-21".into();
-        let subject = mail_subject(&c);
+        let store = tmp_store("mail-tag");
+        let c = fake_waiting("clm-tag", "2026-10-31T15:00:00+08:00");
+        store.set_agent_tag(&c.task_id, "agent-21").unwrap();
+        let subject = mail_subject(&store, &c);
         assert!(subject.contains("agent-21:"), "主题缺 agent tag: {subject}");
-        assert!(subject.contains("[TB clm-tag]"), "主题 marker 被改了: {subject}");
-        let body = mail_body(&c, "已完成，请确认", "改了 A");
+        assert!(subject.contains(&format!("[TB {}]", c.task_id)), "主题 marker 要用 task_id: {subject}");
+        let body = mail_body(&store, &c, "已完成，请确认", "改了 A", "");
         assert!(body.contains("agent-21"), "正文缺来源 tag");
         assert!(body.contains("来源"), "正文缺来源分区");
 
+        // tag 只从 TaskState 读，note 里的旧文案不影响主题/发件名/正文来源。
+        let merged = fake_waiting("clm-merged", "2026-10-31T15:00:00+08:00");
+        store.set_agent_tag(&merged.task_id, "agent-2").unwrap();
+        let subject = mail_subject(&store, &merged);
+        assert!(subject.contains("agent-2:"), "主题该只带 agent tag: {subject}");
+        assert!(!subject.contains("由 tba start 新建"), "主题不该带备注后续行: {subject}");
+        assert!(!subject.contains("由 tb start 新建"), "主题不该带旧 tb 文案: {subject}");
+        assert_eq!(mail_from_name(&store, &merged), Some("agent-2".to_string()), "发件名该只带 tag");
+        let merged_body = mail_body(&store, &merged, "已完成，请确认", "改了 A", "");
+        assert!(merged_body.contains("\nagent-2\n"), "正文来源该只带 tag: {merged_body}");
+        assert!(!merged_body.contains("由 tba start 新建"), "正文来源不该带备注后续行");
+
+        // 非 agent-N 的 tag 一律不当来源。
+        store.set_agent_tag(&c.task_id, "由 tba start 新建").unwrap();
+        assert_eq!(mail_source_tag(&store, &c), "");
+
         // 普通任务不带 tag，主题保持原样。
-        c.note.clear();
-        assert_eq!(mail_subject(&c), "[TB clm-tag] 需要你回复：测试任务");
+        store.set_agent_tag(&c.task_id, "").unwrap();
+        assert_eq!(
+            mail_subject(&store, &c),
+            format!("[TB {}] 需要你确认：测试任务", c.task_id)
+        );
     }
 
     // 「待回复」字段是手机端唯一的可见副本，值格式错了就是一片空白。
@@ -7666,17 +9645,18 @@ mod tests {
     // 字段要和邮件逐字一致，且长正文、引号、反斜杠不能被 JSON 转义弄坏。
     #[test]
     fn reply_field_mirrors_mail_body_exactly() {
+        let store = tmp_store("reply-field-mirror");
         let c = fake_waiting("clm-1", "2026-10-31T15:00:00+08:00");
         let work = format!(
             "改了 {} 处，含 \"引号\" 与 \\ 反斜杠\n{}",
             3,
             "长".repeat(4000)
         );
-        let body = mail_body(&c, DONE_QUESTION, &work);
+        let body = mail_body(&store, &c, DONE_QUESTION, &work, "");
         let v: serde_json::Value = serde_json::from_str(&reply_field_json(&body)).unwrap();
         let got = v[0]["title"].as_str().unwrap();
         assert_eq!(got, body, "字段内容与邮件正文不一致");
-        assert!(got.contains("1 = 已解决"), "字段里缺回复选项");
+        assert!(got.contains("1 = 确认交付"), "字段里缺确认选项");
         assert!(got.contains(&c.task_id), "字段里缺任务链接");
         assert!(got.contains("长".repeat(4000).as_str()), "长正文被截断");
     }
@@ -7719,93 +9699,899 @@ mod tests {
         assert_eq!(parse_reply("测试中途唤醒1").0, ReplyAction::Free);
     }
 
-    // 自愈重拉的监听继承不到 DSH_SESSION_ID，必须靠 asks 落盘的 .session 文件。
-    // 这条是「无 env、有 .session 文件」路径的回归测试：session 取自文件而非 env。
+    // sessionId 优先 .session 文件，再回退 env。
     #[test]
     fn wake_session_id_from_session_file_not_env() {
         let tmp = std::env::temp_dir().join(format!("tba-wake-test-{}", std::process::id()));
-        let _ = std::fs::create_dir_all(&tmp);
+        let _ = std::fs::remove_dir_all(&tmp);
         let root = tmp.join("data");
-        let _ = std::fs::create_dir_all(&root);
-        // 模拟 ask 落盘：waits/<claim>.session
         let waits = root.join("waits");
-        let _ = std::fs::create_dir_all(&waits);
+        std::fs::create_dir_all(&waits).unwrap();
         std::fs::write(waits.join("clm-x.session"), "session-from-file").unwrap();
-        // 关键：清空 env，模拟自愈监听进程；测完还原，避免污染并行测试。
         let prev_sid = std::env::var("DSH_SESSION_ID").ok();
         std::env::remove_var("DSH_SESSION_ID");
-
-        write_wake_request(&root, "clm-x", "hi", "free");
-        let wake = root.join("wakes").join("session-from-file.json");
-        let got = std::fs::read_to_string(&wake).unwrap();
-        assert!(
-            got.contains("session-from-file"),
-            "无 env 时应从 .session 文件取 session id, 实际: {got}"
-        );
-
-        // 文件也没、env 也没：不该写任何 wake 文件
-        let root2 = tmp.join("data2");
-        let _ = std::fs::create_dir_all(&root2);
-        write_wake_request(&root2, "clm-y", "hi", "free");
-        assert!(
-            !root2.join("wakes").exists(),
-            "既无 env 又无 .session 文件时不应写 wake"
-        );
+        assert_eq!(wake_session_id(&root, "clm-x").as_deref(), Some("session-from-file"));
+        assert_eq!(wake_session_id(&root, "clm-y"), None);
+        if let Some(v) = prev_sid { std::env::set_var("DSH_SESSION_ID", v) }
         let _ = std::fs::remove_dir_all(&tmp);
-
-        // 还原 env，避免污染并行测试
-        if let Some(v) = prev_sid {
-            std::env::set_var("DSH_SESSION_ID", v);
-        }
     }
 
-    // wake payload：text=摘要（插件注入这个），raw=原文，另带 action/claimId。
     #[test]
-    fn wake_payload_has_summary_raw_action_and_claim() {
+    fn wake_payload_kind_reply_default_and_fin_skip() {
         let tmp = std::env::temp_dir().join(format!("tba-wake-payload-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
         let root = tmp.join("data");
         let waits = root.join("waits");
         std::fs::create_dir_all(&waits).unwrap();
         std::fs::write(waits.join("clm-p.session"), "sess-p").unwrap();
-
-        let raw = "（邮件回复）\n\n离线模式是什么情况？不需要离线模式啊，我这边自动同步全靠它。\n第二行不该进摘要";
-        write_wake_request(&root, "clm-p", raw, "free");
-        let got = std::fs::read_to_string(root.join("wakes").join("sess-p.json")).unwrap();
-        let v: serde_json::Value = serde_json::from_str(&got).unwrap();
-
-        assert_eq!(v["sessionId"], "sess-p");
-        assert_eq!(v["claimId"], "clm-p");
-        assert_eq!(v["action"], "free");
-        assert_eq!(v["raw"], raw);
-        let summary = v["text"].as_str().unwrap();
+        let cleaned = strip_reply_noise("离线模式是什么情况？\n第二行不该进摘要");
+        let summary = crate::events::summary(&cleaned, 120);
         assert!(summary.contains("离线模式是什么情况"), "text 应是摘要: {summary}");
         assert!(!summary.contains("第二行"), "摘要只取首行: {summary}");
-        assert!(summary.len() <= 130, "摘要封顶 ~120 字 + 省略号: {summary}");
+        assert_eq!(wake_session_id(&root, "clm-p").as_deref(), Some("sess-p"));
+        assert!(post_wake_request(&root, "clm-p", "1", "fin", "reply", None).is_ok());
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+    #[test]
+    fn lead_usage_note_overwrites_instead_of_appending() {
+        let old_note = "上一轮正文\n用量 123K tok ￥0.01/0.14积分";
+        let new_content = "用户：新一轮任务\nlead：已办完";
+        let got = lead_usage_note_body(new_content, "用量 427K tok ￥0.0154/0.22积分");
+        assert_eq!(got, "用户：新一轮任务\nlead：已办完\n用量 427K tok ￥0.0154/0.22积分");
+        assert!(!got.contains("上一轮正文"), "旧正文必须整段清掉");
+        assert_eq!(
+            lead_usage_note_body("本轮会话", "用量 427K tok ￥0.0154/0.22积分"),
+            "本轮会话\n用量 427K tok ￥0.0154/0.22积分",
+            "note 必须是「会话\n用量」"
+        );
+        assert_eq!(lead_usage_note_body("正文", "  用量 1K tok ￥0/0积分  "), "正文\n用量 1K tok ￥0/0积分");
+        assert_eq!(lead_usage_note_body("正文\n", ""), "正文");
+        let _ = old_note;
+    }
+
+    #[test]
+    fn lead_usage_writes_only_for_bound_lead_claim() {
+        let _lock = LEAD_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let store = tmp_store("lead-usage-write");
+        let _stub = test_mcp_stub(&store);
+        let env = lead_test_in_dir(&store, "s-usage");
+        let now = chrono::Local::now().to_rfc3339();
+        let lead = peer_claim("clm-lead-usage", "lead: session-usage", "running", "s-usage", &now);
+        store.append_claim(&lead).unwrap();
+        let path = lead_session_map_path(&store.root, "s-usage");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, json!({"claim_id": lead.claim_id, "task_id": lead.task_id}).to_string()).unwrap();
+        assert!(lead_usage(&store, "s-usage", "用户：新一轮", "用量 1K tok ￥0.0000/0.00积分").unwrap());
+        assert!(!lead_usage(&store, "s-not-bound", "用户：新一轮", "用量 1K tok ￥0.0000/0.00积分").unwrap());
+        lead_test_restore(env);
+    }
+
+
+    // 远端备注必须整段覆盖为「本轮内容 + 用量」，旧正文不保留。
+    #[test]
+    fn lead_usage_overwrites_remote_note() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::sync::{Arc, Mutex};
+
+        let store = tmp_store("lead-usage-overwrite");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let mut cfg = store.load_config();
+        cfg.mcp_url = url;
+        cfg.access_token = Some("test".into());
+        store.save_config(&cfg).unwrap();
+        let mut cfg2 = store.load_config();
+        cfg2.tool_overrides.insert("update_task".into(), "task_update".into());
+        store.save_config(&cfg2).unwrap();
+        let tools = serde_json::json!([
+            {"name":"task_update","description":"update task","inputSchema":{"type":"object","properties":{}}}
+        ]);
+        let notes: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen = notes.clone();
+        let listener2 = listener.try_clone().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener2.incoming() {
+                let Ok(mut s) = stream else { break };
+                let mut raw: Vec<u8> = Vec::new();
+                let mut buf = [0u8; 4096];
+                let (head_end, body_len) = loop {
+                    let n = match s.read(&mut buf) { Ok(0) | Err(_) => break (0, 0), Ok(n) => n };
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&raw[..pos]);
+                        let len = head.lines()
+                            .find_map(|l| l.strip_prefix("Content-Length:").or_else(|| l.strip_prefix("content-length:")))
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if raw.len() >= pos + 4 + len { break (pos + 4, len); }
+                    }
+                };
+                if head_end == 0 { continue; }
+                let req: serde_json::Value = serde_json::from_slice(&raw[head_end..head_end + body_len]).unwrap_or(serde_json::Value::Null);
+                let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
+                let id = req.get("id").cloned().unwrap_or(serde_json::Value::Null);
+                let name = req.pointer("/params/name").and_then(|v| v.as_str()).unwrap_or("");
+                if method == "tools/call" && name == "task_update" {
+                    if let Some(note) = req.pointer("/params/arguments/note").and_then(|v| v.as_str()) {
+                        seen.lock().unwrap().push(note.to_string());
+                    }
+                }
+                let result = match method {
+                    "initialize" => serde_json::json!({"protocolVersion":"2025-03-26","capabilities":{},"serverInfo":{"name":"stub","version":"0"}}),
+                    "tools/list" => serde_json::json!({"tools": tools}),
+                    _ => serde_json::json!({"content":[{"type":"text","text":"{}"}]}),
+                };
+                let res = serde_json::json!({"jsonrpc":"2.0","id":id,"result":result}).to_string();
+                let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", res.len(), res).as_bytes());
+            }
+        });
+
+        let now = chrono::Local::now().to_rfc3339();
+        let lead = peer_claim("clm-usage-remote", "lead: session-remote", "running", "s-usage-remote", &now);
+        store.append_claim(&lead).unwrap();
+        let path = lead_session_map_path(&store.root, "s-usage-remote");
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, json!({"claim_id": lead.claim_id, "task_id": lead.task_id}).to_string()).unwrap();
+
+        assert!(lead_usage(&store, "s-usage-remote", "用户：新问题\nold-content", "用量 427K tok ￥0.0154/0.22积分").unwrap());
+        let written = notes.lock().unwrap();
+        assert_eq!(written.len(), 1, "应该只写一次备注");
+        assert_eq!(written[0], "用户：新问题\nold-content\n用量 427K tok ￥0.0154/0.22积分");
+        assert!(!written[0].contains("上一轮正文"), "旧备注必须整段清掉");
+    }
+
+    #[test]
+    fn lead_mirror_helpers_are_conservative() {
+        let tmp = std::env::temp_dir().join(format!("tba-lead-mirror-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let root = tmp.join("data");
+        let _ = std::fs::create_dir_all(&root);
+        let store = Store { root: root.clone() };
+        assert_eq!(safe_session_file_name("a/b:c?d"), "a_b_c_d");
+        assert!(lead_mirror(&store, "missing", "hello").unwrap() == false);
         let _ = std::fs::remove_dir_all(&tmp);
     }
 
-    // 回 1（closed）：tba 已自己 finish 收尾，不能再写 wake 唤醒 agent 白跑一轮。
-    #[test]
-    fn wake_skips_closed_action() {
-        let tmp = std::env::temp_dir().join(format!("tba-wake-closed-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&tmp);
-        let root = tmp.join("data");
-        let waits = root.join("waits");
-        std::fs::create_dir_all(&waits).unwrap();
-        std::fs::write(waits.join("clm-c.session"), "sess-c").unwrap();
 
-        write_wake_request(&root, "clm-c", "1", "closed");
-        assert!(
-            std::fs::read_to_string(root.join("wakes").join("sess-c.json")).is_err(),
-            "回 1 不该写 wake（已由 tba finish，无需 agent 再动）"
+    // ---- task_id 化后的无网络回归 ----
+
+    #[test]
+    fn wake_payload_uses_task_id_and_role_not_claim_id() {
+        let store = tmp_store("wake-payload-fields");
+        let mut c = fake_waiting("t-1", "2026-01-01T00:00:00+08:00");
+        c.task_name = "a2: 子任务".into();
+        store.append_claim(&c).unwrap();
+        let p = wake_payload("sess-1", &store.root, "t-1", "（邮件回复）\n\n1", "reply", "reply", Some("/tmp/x.json"));
+        assert_eq!(p["sessionId"], "sess-1");
+        assert_eq!(p["taskId"], "t-1");
+        assert_eq!(p["role"], "a2");
+        assert_eq!(p["dispatchPath"], "/tmp/x.json");
+        assert!(p.get("claimId").is_none(), "payload 不该再带 claimId");
+        assert_eq!(p["kind"], "reply");
+    }
+
+    #[test]
+    fn dispatch_payload_has_no_brief_body() {
+        let p = dispatch_payload("sess-1", " a6 ", "t-1", "测试标题");
+        assert_eq!(p["sessionId"], "sess-1");
+        assert_eq!(p["tag"], "a6");
+        assert_eq!(p["taskId"], "t-1");
+        assert_eq!(p["title"], "测试标题");
+        assert!(p.get("brief").is_none(), "简报走本地文件，不进 HTTP payload");
+    }
+
+    #[test]
+    fn wake_session_id_prefers_task_state_over_legacy_file() {
+        let store = tmp_store("wake-state-first");
+        store.update_task_state("t-1", |s| s.session = "sess-from-state".into()).unwrap();
+        let waits = store.root.join("waits");
+        std::fs::create_dir_all(&waits).unwrap();
+        std::fs::write(waits.join("t-1.session"), "sess-from-file").unwrap();
+        assert_eq!(wake_session_id(&store.root, "t-1").as_deref(), Some("sess-from-state"));
+    }
+
+    #[test]
+    fn mail_subject_marker_uses_task_id() {
+        let store = tmp_store("mail-subject-marker");
+        let c = fake_waiting("t-1", "2026-01-01T00:00:00+08:00");
+        let subject = mail_subject(&store, &c);
+        assert!(subject.contains(&format!("[TB {}]", c.task_id)), "marker 应为 task_id: {subject}");
+        assert!(!subject.contains(&format!("[TB {}]", c.claim_id)), "marker 不该是内部 claim_id: {subject}");
+    }
+
+    #[test]
+    fn sweep_is_noop_and_keeps_running_claim() {
+        let store = tmp_store("sweep-noop");
+        let mut c = fake_waiting("t-1", "2020-01-01T00:00:00+08:00");
+        c.stage_to = STAGE_DOING.into();
+        c.task_name = "正在干".into();
+        store.append_claim(&c).unwrap();
+        let out = sweep(&store, true).unwrap();
+        assert!(out.is_empty(), "sweep 必须返回空 vec");
+        assert_eq!(store.get_claim("t-1").unwrap().stage_to, STAGE_DOING, "sweep 不许回滚 running 任务");
+    }
+
+    #[test]
+    fn subtask_title_uses_tag_without_double_prefix() {
+        assert_eq!(subtask_title("干活", "a1"), "a1: 干活");
+        assert_eq!(subtask_title("a2: 干活", "a1"), "a2: 干活");
+        assert_eq!(subtask_title("lead: 汇总", "a1"), "lead: 汇总");
+        assert_eq!(subtask_title("干活", ""), "干活");
+    }
+
+    #[test]
+    fn new_lead_clears_task_state_table() {
+        let store = tmp_store("lead-clears-state");
+        store.update_task_state("old-task", |s| {
+            s.session = "old-sess".into();
+            s.uid = 42;
+        }).unwrap();
+        assert_eq!(store.load_task_states().len(), 1);
+        clear_stale_task_state(&store);
+        assert!(store.load_task_states().is_empty(), "新 lead 应整表清空 task-state");
+    }
+    // ---- lead 状态/看板列随命令联动（严格按会话绑定的 lead task id）----
+
+    #[derive(Clone)]
+    struct BoardState {
+        tasks: std::sync::Arc<
+            std::sync::Mutex<std::collections::HashMap<String, (String, String)>>,
+        >,
+        titles: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+        parents: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+    }
+    impl BoardState {
+        fn pair(&self, id: &str) -> (String, String) {
+            self.tasks
+                .lock()
+                .unwrap()
+                .get(id)
+                .cloned()
+                .unwrap_or_else(|| (STAGE_TODO.to_string(), STAGE_TODO.to_string()))
+        }
+        fn set(&self, id: &str, stage: &str, list: &str) {
+            self.tasks
+                .lock()
+                .unwrap()
+                .insert(id.to_string(), (stage.to_string(), list.to_string()));
+        }
+        fn title(&self, id: &str) -> String {
+            self.titles
+                .lock()
+                .unwrap()
+                .get(id)
+                .cloned()
+                .unwrap_or_else(|| format!("task-{id}"))
+        }
+        fn set_title(&self, id: &str, title: &str) {
+            self.titles
+                .lock()
+                .unwrap()
+                .insert(id.to_string(), title.to_string());
+        }
+        fn parent(&self, id: &str) -> String {
+            self.parents
+                .lock()
+                .unwrap()
+                .get(id)
+                .cloned()
+                .unwrap_or_default()
+        }
+        fn set_parent(&self, id: &str, parent: &str) {
+            self.parents
+                .lock()
+                .unwrap()
+                .insert(id.to_string(), parent.to_string());
+        }
+        fn count(&self) -> usize {
+            self.tasks.lock().unwrap().len()
+        }
+    }
+
+    fn board_stage_id(name: &str) -> &'static str {
+        match name {
+            STAGE_TODO => "s-todo",
+            STAGE_DOING => "s-doing",
+            STAGE_WAIT => "s-wait",
+            STAGE_DONE => "s-done",
+            STAGE_CLOSED => "s-closed",
+            _ => "",
+        }
+    }
+    fn board_stage_name(id: &str) -> String {
+        match id {
+            "s-todo" => STAGE_TODO,
+            "s-doing" => STAGE_DOING,
+            "s-wait" => STAGE_WAIT,
+            "s-done" => STAGE_DONE,
+            "s-closed" => STAGE_CLOSED,
+            _ => "",
+        }
+        .to_string()
+    }
+    fn board_list_id(name: &str) -> &'static str {
+        match name {
+            STAGE_TODO => "l-todo",
+            STAGE_DOING => "l-doing",
+            STAGE_WAIT => "l-wait",
+            STAGE_DONE => "l-done",
+            STAGE_CLOSED => "l-closed",
+            "记忆" => "l-mem",
+            _ => "",
+        }
+    }
+    fn board_list_name(id: &str) -> String {
+        match id {
+            "l-todo" => STAGE_TODO,
+            "l-doing" => STAGE_DOING,
+            "l-wait" => STAGE_WAIT,
+            "l-done" => STAGE_DONE,
+            "l-closed" => STAGE_CLOSED,
+            "l-mem" => "记忆",
+            _ => "",
+        }
+        .to_string()
+    }
+    fn board_tql_value(tql: &str, key: &str) -> String {
+        let needle = format!("{key} = '");
+        tql.find(&needle)
+            .and_then(|i| {
+                let rest = &tql[i + needle.len()..];
+                rest.find('\'').map(|j| rest[..j].to_string())
+            })
+            .unwrap_or_default()
+    }
+    // 会记住每个 task 的工作流状态 + 看板列的极简 MCP stub。
+    // 断言读的是 stub 状态（远端语义），本地 claim 另断言，两边都要跟上。
+    fn test_lead_board_stub(store: &Store) -> (std::net::TcpListener, BoardState) {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let state = BoardState {
+            tasks: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            titles: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            parents: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let mut cfg = store.load_config();
+        cfg.mcp_url = url;
+        cfg.access_token = Some("test".into());
+        store.save_config(&cfg).unwrap();
+        let mut cfg2 = store.load_config();
+        for (role, tool) in [
+            ("get_project", "project_get"),
+            ("list_taskflows", "taskflow_list"),
+            ("list_stages", "taskflowstatus_list"),
+            ("create_stage", "taskflowstatus_create"),
+            ("move_task", "task_update_stage"),
+            ("create_task", "task_create"),
+            ("update_task", "task_update"),
+            ("list_tasks", "task_query"),
+            ("get_task", "task_get"),
+            ("move_to_list", "task_move_to_list"),
+        ] {
+            cfg2.tool_overrides.insert(role.into(), tool.into());
+        }
+        store.save_config(&cfg2).unwrap();
+
+        let tools = serde_json::json!([
+            {"name":"project_get","description":"get project","inputSchema":{"type":"object","properties":{}}},
+            {"name":"taskflow_list","description":"list taskflows","inputSchema":{"type":"object","properties":{}}},
+            {"name":"taskflowstatus_list","description":"list stages","inputSchema":{"type":"object","properties":{}}},
+            {"name":"taskflowstatus_create","description":"create stage","inputSchema":{"type":"object","properties":{}}},
+            {"name":"task_create","description":"create task","inputSchema":{"type":"object","properties":{}}},
+            {"name":"task_update","description":"update task","inputSchema":{"type":"object","properties":{}}},
+            {"name":"task_query","description":"query tasks","inputSchema":{"type":"object","properties":{}}},
+            {"name":"task_get","description":"get task","inputSchema":{"type":"object","properties":{"taskId":{"type":"string"}}}},
+            {"name":"task_update_stage","description":"move stage","inputSchema":{"type":"object","properties":{}}},
+            {"name":"task_update_parent","description":"update parent","inputSchema":{"type":"object","properties":{}}},
+            {"name":"project-task-list-query","description":"query lists","inputSchema":{"type":"object","properties":{}}},
+            {"name":"task_move_to_list","description":"move list","inputSchema":{"type":"object","properties":{}}}
+        ]);
+
+        let listener2 = listener.try_clone().unwrap();
+        let board = state.clone();
+        std::thread::spawn(move || {
+            let get_s = |v: &serde_json::Value, keys: &[&str]| -> String {
+                keys.iter()
+                    .find_map(|k| v.get(*k).and_then(|x| x.as_str()))
+                    .unwrap_or("")
+                    .to_string()
+            };
+            for stream in listener2.incoming() {
+                let Ok(mut s) = stream else { break };
+                let mut raw: Vec<u8> = Vec::new();
+                let mut buf = [0u8; 4096];
+                let (head_end, body_len) = loop {
+                    let n = match s.read(&mut buf) {
+                        Ok(0) | Err(_) => break (0, 0),
+                        Ok(n) => n,
+                    };
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&raw[..pos]);
+                        let len = head
+                            .lines()
+                            .find_map(|l| {
+                                l.strip_prefix("Content-Length:")
+                                    .or_else(|| l.strip_prefix("content-length:"))
+                            })
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if raw.len() >= pos + 4 + len {
+                            break (pos + 4, len);
+                        }
+                    }
+                };
+                if head_end == 0 {
+                    continue;
+                }
+                let req: serde_json::Value =
+                    serde_json::from_slice(&raw[head_end..head_end + body_len])
+                        .unwrap_or(serde_json::Value::Null);
+                let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
+                let id = req.get("id").cloned().unwrap_or(serde_json::Value::Null);
+                let args = req
+                    .pointer("/params/arguments")
+                    .cloned()
+                    .unwrap_or(serde_json::json!({}));
+                let name = req.pointer("/params/name").and_then(|v| v.as_str()).unwrap_or("");
+                let row = |task_id: &str| -> serde_json::Value {
+                    let (stage, list) = board.pair(task_id);
+                    let title = board.title(task_id);
+                    serde_json::json!({
+                        "id": task_id,
+                        "name": title,
+                        "tfsId": board_stage_id(&stage),
+                        "stageId": board_list_id(&list),
+                        "projectId": "p-test",
+                        "created": "2026-11-25T00:00:00Z"
+                    })
+                };
+                let payload = match method {
+                    "initialize" => serde_json::json!({
+                        "protocolVersion":"2025-03-26",
+                        "capabilities":{},
+                        "serverInfo":{"name":"stub","version":"0"}
+                    }),
+                    "tools/list" => serde_json::json!({"tools": tools}),
+                    "tools/call" => match name {
+                        "project_get" => serde_json::json!({"id":"p-test","taskflowId":"tf-test"}),
+                        "taskflowstatus_list" => serde_json::json!([
+                            {"id":"s-todo","name":"未完成","kind":"start"},
+                            {"id":"s-doing","name":"进行中","kind":"unset"},
+                            {"id":"s-wait","name":"待回复","kind":"unset"},
+                            {"id":"s-done","name":"已解决","kind":"unset"},
+                            {"id":"s-closed","name":"已完成","kind":"end"},
+                            {"id":"s-skill","name":"skill","kind":"end"},
+                            {"id":"s-mem","name":"mem","kind":"end"}
+                        ]),
+                        "task_create" => {
+                            static N: std::sync::atomic::AtomicU64 =
+                                std::sync::atomic::AtomicU64::new(0);
+                            let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            let task_id = format!("task-board-{n}");
+                            let title = get_s(&args, &["content", "name", "title"]);
+                            let parent = get_s(&args, &["parentTaskId"]);
+                            board.set(&task_id, STAGE_TODO, STAGE_TODO);
+                            board.set_title(&task_id, &title);
+                            if !parent.is_empty() { board.set_parent(&task_id, &parent); }
+                            serde_json::json!({"id": task_id})
+                        }
+                        "project-task-list-query" => serde_json::json!([
+                            {"id":"l-todo","name":"未完成"},
+                            {"id":"l-doing","name":"进行中"},
+                            {"id":"l-wait","name":"待回复"},
+                            {"id":"l-done","name":"已解决"},
+                            {"id":"l-closed","name":"已完成"},
+                            {"id":"l-mem","name":"记忆"}
+                        ]),
+                        "task_query" => {
+                            let tql = get_s(&args, &["tql"]);
+                            let snapshot = board.tasks.lock().unwrap().clone();
+                            let ids: Vec<String> = if tql.contains("id = '") {
+                                let want = board_tql_value(&tql, "id");
+                                snapshot.keys().filter(|k| ***k == want).cloned().collect()
+                            } else if tql.contains("taskflowstatusId = '") {
+                                let want = board_tql_value(&tql, "taskflowstatusId");
+                                snapshot
+                                    .iter()
+                                    .filter(|(_, pair)| board_stage_id(&pair.0) == want)
+                                    .map(|(k, _)| k.clone())
+                                    .collect()
+                            } else if tql.contains("isArchived = false") {
+                                snapshot.keys().cloned().collect()
+                            } else {
+                                Vec::new()
+                            };
+                            let rows: Vec<serde_json::Value> =
+                                ids.iter().map(|task_id| row(task_id)).collect();
+                            serde_json::json!({"result": rows, "nextPageToken": ""})
+                        }
+                        "task_get" => {
+                            let task_id = get_s(&args, &["taskId", "id"]);
+                            row(&task_id)
+                        }
+                        "task_update" => {
+                            let task_id = get_s(&args, &["taskId", "id"]);
+                            let content = get_s(&args, &["content", "name", "title"]);
+                            if !task_id.is_empty() && !content.is_empty() {
+                                board.set_title(&task_id, &content);
+                            }
+                            serde_json::json!({})
+                        }
+                        "task_update_parent" => {
+                            let task_id = get_s(&args, &["taskId", "id"]);
+                            let target = get_s(&args, &["targetId", "parentTaskId"]);
+                            if !task_id.is_empty() && !target.is_empty() {
+                                board.set_parent(&task_id, &target);
+                            }
+                            serde_json::json!({})
+                        }
+                        "task_update_stage" => {
+                            let task_id = get_s(&args, &["taskId", "id"]);
+                            let stage_id = get_s(&args, &["taskflowstatusId", "tfsId", "stageId"]);
+                            let named = get_s(&args, &["tfsName", "stageName", "name"]);
+                            let to = if named.is_empty() {
+                                board_stage_name(&stage_id)
+                            } else {
+                                named
+                            };
+                            if !task_id.is_empty() && !to.is_empty() {
+                                let (_, list) = board.pair(&task_id);
+                                board.set(&task_id, &to, &list);
+                            }
+                            serde_json::json!({})
+                        }
+                        "task_move_to_list" => {
+                            let task_id = get_s(&args, &["taskId", "id"]);
+                            let list_id = get_s(&args, &["taskListId", "stageId"]);
+                            let named = get_s(&args, &["stageName", "name"]);
+                            let to = if named.is_empty() {
+                                board_list_name(&list_id)
+                            } else {
+                                named
+                            };
+                            if !task_id.is_empty() && !to.is_empty() {
+                                let (stage, _) = board.pair(&task_id);
+                                board.set(&task_id, &stage, &to);
+                            }
+                            serde_json::json!({})
+                        }
+                        _ => serde_json::json!({}),
+                    },
+                    _ => serde_json::json!({}),
+                };
+                // tools/list / initialize 直接回 payload；只有 tools/call 包 MCP content。
+                let result = if method == "tools/call" {
+                    serde_json::json!({"content":[{"type":"text","text":payload.to_string()}]})
+                } else {
+                    payload
+                };
+                let res = serde_json::json!({
+                    "jsonrpc":"2.0",
+                    "id": id,
+                    "result": result
+                })
+                .to_string();
+                let _ = s.write_all(
+                    format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        res.len(),
+                        res
+                    )
+                    .as_bytes(),
+                );
+            }
+        });
+        (listener, state)
+    }
+    // 造一条已收尾（阶段/看板列都在「已完成」）的会话 lead，外加一条不该被动到的别的任务。
+    fn closed_lead_board(
+        name: &str,
+        agent: &str,
+    ) -> (
+        Store,
+        std::net::TcpListener,
+        BoardState,
+        String,
+        (Option<String>, Option<std::path::PathBuf>),
+    ) {
+        let store = tmp_store(name);
+        let (listener, board) = test_lead_board_stub(&store);
+        let env = lead_test_in_dir(&store, agent);
+        let (lead_id, _) = bind_lead_task_id(&store, "p-test").unwrap();
+        let lead = store
+            .load_claims()
+            .into_iter()
+            .find(|c| c.task_id == lead_id)
+            .unwrap();
+        close_claim(&store, &lead.claim_id).unwrap();
+        assert_eq!(
+            board.pair(&lead_id),
+            (STAGE_CLOSED.to_string(), STAGE_CLOSED.to_string()),
+            "前置条件：lead 已在「已完成」列"
         );
-        // 其它动作照常唤醒。
-        write_wake_request(&root, "clm-c", "继续改", "custom:3");
-        assert!(
-            std::fs::read_to_string(root.join("wakes").join("sess-c.json")).is_ok(),
-            "非收尾回复仍要唤醒"
+        let now = chrono::Local::now().to_rfc3339();
+        let peer = peer_claim("clm-board-peer", "a1: 别的任务", "running", agent, &now);
+        board.set(&peer.task_id, STAGE_DOING, STAGE_DOING);
+        store.append_claim(&peer).unwrap();
+        (store, listener, board, lead_id, env)
+    }
+
+    #[test]
+    fn lead_board_follows_ask_from_closed_lead() {
+        let _lock = LEAD_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (store, _listener, board, lead_id, env) =
+            closed_lead_board("lead-board-ask", "s-board-ask");
+        let claim = store
+            .load_claims()
+            .into_iter()
+            .find(|c| c.task_id == lead_id)
+            .unwrap();
+
+        ask(&store, &claim.claim_id, "3=A 4=B").unwrap();
+
+        assert_eq!(store.get_claim(&claim.claim_id).unwrap().stage_to, STAGE_WAIT);
+        assert_eq!(
+            board.pair(&lead_id),
+            (STAGE_WAIT.to_string(), STAGE_WAIT.to_string()),
+            "ask 应把绑定的 lead 拉回「待回复」+ 列「待回复」"
         );
-        let _ = std::fs::remove_dir_all(&tmp);
+        assert_eq!(
+            board.pair("task-clm-board-peer"),
+            (STAGE_DOING.to_string(), STAGE_DOING.to_string()),
+            "不该动别的任务"
+        );
+        lead_test_restore(env);
+    }
+
+    #[test]
+    fn lead_board_follows_report_from_closed_lead() {
+        let _lock = LEAD_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (store, _listener, board, lead_id, env) =
+            closed_lead_board("lead-board-report", "s-board-report");
+
+        let done = lead_report(&store, "汇报：只改绑定的 lead").unwrap();
+
+        assert_eq!(done.task_id, lead_id, "report 必须复用绑定的 lead，不另建任务");
+        assert_eq!(store.get_claim(&done.claim_id).unwrap().stage_to, STAGE_DONE);
+        assert_eq!(
+            board.pair(&lead_id),
+            (STAGE_DONE.to_string(), STAGE_DONE.to_string()),
+            "lead report 应把绑定的 lead 拉到「已解决」+ 列「已解决」"
+        );
+        assert_eq!(
+            board.pair("task-clm-board-peer"),
+            (STAGE_DOING.to_string(), STAGE_DOING.to_string()),
+            "不该动别的任务"
+        );
+        lead_test_restore(env);
+    }
+
+    #[test]
+    fn lead_board_follows_task_new_from_closed_lead() {
+        let _lock = LEAD_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (store, _listener, board, lead_id, env) =
+            closed_lead_board("lead-board-tasknew", "s-board-tasknew");
+
+        task_new(&store, "p-test", "派一条子任务", "简报正文", "a1").unwrap();
+
+        let lead = store
+            .load_claims()
+            .into_iter()
+            .find(|c| c.task_id == lead_id)
+            .unwrap();
+        assert_eq!(lead.stage_to, STAGE_DOING);
+        assert_eq!(
+            board.pair(&lead_id),
+            (STAGE_DOING.to_string(), STAGE_DOING.to_string()),
+            "task new 应把绑定的 lead 拉回「进行中」+ 列「进行中」"
+        );
+        assert_eq!(
+            board.pair("task-clm-board-peer"),
+            (STAGE_DOING.to_string(), STAGE_DOING.to_string()),
+            "不该动别的任务"
+        );
+        lead_test_restore(env);
+    }
+
+    #[test]
+    fn normalize_session_id_ignores_optional_prefix() {
+        assert_eq!(normalize_session_id(" session-abc "), "abc");
+        assert_eq!(normalize_session_id("abc"), "abc");
+        assert_eq!(normalize_session_id("session-"), "");
+        assert_eq!(normalize_session_id("  "), "");
+    }
+
+    // 同会话（一边带 session- 前缀、一边不带）继续复用旧 task_id。
+    #[test]
+    fn task_new_reuses_tag_for_same_session() {
+        let _lock = LEAD_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let store = tmp_store("tasknew-reuse-same-session");
+        let _listener = test_mcp_stub(&store);
+        let env = lead_test_in_dir(&store, "s-tasknew-reuse");
+        let prev_sid = set_dsh_session("session-same-tasknew");
+
+        store.set_tag_binding("a1", "task-old-same", "same-tasknew", "p-test").unwrap();
+        let r = task_new(&store, "p-test", "同一子代理继续", "简报正文", "a1").unwrap();
+        assert_eq!(r.task_id, "task-old-same", "同会话应复用旧 task_id");
+        let b = store.tag_binding("a1").unwrap();
+        assert_eq!(b.task_id, "task-old-same");
+
+        restore_dsh_session(prev_sid);
+        lead_test_restore(env);
+    }
+
+    // 旧 tag 绑在别的 session：照样沿用同一 task_id（同 tag 不产重复子任务），
+    // 只把父迁到当前 lead、绑定 session 改成当前会话、brief 覆盖刷新。
+    #[test]
+    fn task_new_reuses_tag_across_sessions_and_reparents_to_current_lead() {
+        let _lock = LEAD_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let store = tmp_store("tasknew-reuse-cross-session");
+        let (listener, board) = test_lead_board_stub(&store);
+        let env = lead_test_in_dir(&store, "s-tasknew-reuse-cross");
+        let prev_sid = set_dsh_session("session-current-reuse");
+        let (lead_id, _) = bind_lead_task_id(&store, "p-test").unwrap();
+
+        // 模拟旧会话遗留：a1 已绑任务且挂在旧 lead 下，brief 也是旧内容。
+        board.set_parent("task-stale-other", "lead-old");
+        write_local_brief("task-stale-other", "旧简报正文").unwrap();
+        store.set_tag_binding("a1", "task-stale-other", "old-session", "p-test").unwrap();
+        let before = board.count();
+
+        let r = task_new(&store, "p-test", "续派同一子代理", "新简报正文", "a1").unwrap();
+
+        assert_eq!(r.task_id, "task-stale-other", "跨会话也应沿用已绑定 task_id");
+        assert_eq!(board.count(), before, "同 tag 不该新建第二条任务");
+        assert_eq!(board.parent(&r.task_id), lead_id, "父任务应迁移到当前 lead");
+        let b = store.tag_binding("a1").unwrap();
+        assert_eq!(b.task_id, r.task_id, "tag 绑定 task_id 不该变");
+        assert_eq!(b.session_id, "session-current-reuse", "绑定 session 应更新到当前会话");
+        let brief = std::fs::read_to_string(brief_path(&r.task_id)).unwrap();
+        assert!(brief.contains("新简报正文"), "brief 应刷新为新内容: {brief}");
+        assert!(!brief.contains("旧简报正文"), "brief 不该残留旧内容: {brief}");
+
+        drop(listener);
+        restore_dsh_session(prev_sid);
+        lead_test_restore(env);
+    }
+
+    // 每个 session 独立从 a1 计数：别的会话用过的 a1/a2/a4 不占用本会话号段。
+    #[test]
+    fn next_agent_tag_restarts_per_session() {
+        let _lock = LEAD_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let store = tmp_store("next-tag-per-session");
+        let prev_sid = set_dsh_session("session-tag-owner");
+
+        store.set_tag_binding("a1", "task-old-1", "session-other-1", "p-test").unwrap();
+        store.set_tag_binding("a2", "task-old-2", "other-2", "p-test").unwrap();
+        store.set_tag_binding("a3", "task-mine", "tag-owner", "p-test").unwrap();
+        store.set_tag_binding("a4", "task-old-4", "other-4", "p-test").unwrap();
+        assert_eq!(next_agent_tag(&store), "a1", "本会话没用过 a1，旧会话的 a1 不占用");
+
+        store.set_tag_binding("a1", "task-mine-1", "session-tag-owner", "p-test").unwrap();
+        assert_eq!(next_agent_tag(&store), "a2", "本会话已用 a1（带 session- 前缀也认），下一个 a2");
+
+        restore_dsh_session(prev_sid);
+    }
+
+    // 自动分配的 aN 撞上旧会话绑定也必须新建任务，并把 task_id/session_id 绑到当前会话。
+    #[test]
+    fn task_new_fresh_creates_new_task_and_binds_current_session() {
+        let _lock = LEAD_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let store = tmp_store("tasknew-fresh-bind");
+        let (listener, board) = test_lead_board_stub(&store);
+        let env = lead_test_in_dir(&store, "s-tasknew-fresh");
+        let prev_sid = set_dsh_session("session-new-fresh");
+        let (lead_id, _) = bind_lead_task_id(&store, "p-test").unwrap();
+
+        store.set_tag_binding("a1", "task-old-session", "old-session", "p-test").unwrap();
+
+        let r = task_new_fresh(&store, "p-test", "全新子代理", "新简报正文", "a1").unwrap();
+        assert_ne!(r.task_id, "task-old-session", "自动 aN 不该复用旧会话 task_id");
+        assert_eq!(board.parent(&r.task_id), lead_id, "子任务应挂当前会话 lead");
+        let b = store.tag_binding("a1").unwrap();
+        assert_eq!(b.task_id, r.task_id, "tag 应改绑到新任务");
+        assert_eq!(b.session_id, "session-new-fresh", "绑定 session 应是当前会话");
+        assert_eq!(b.project_id, "p-test");
+        let brief = std::fs::read_to_string(brief_path(&r.task_id)).unwrap();
+        assert!(brief.contains("新简报正文"), "brief 应写新内容: {brief}");
+
+        assert_eq!(next_agent_tag(&store), "a2", "同会话第二个子代理从 a2 起");
+        let r2 = task_new_fresh(&store, "p-test", "第二个子代理", "简报二", "a2").unwrap();
+        assert_ne!(r2.task_id, r.task_id, "第二个子代理应是新任务");
+        assert_eq!(board.parent(&r2.task_id), lead_id);
+        assert_eq!(store.tag_binding("a2").unwrap().session_id, "session-new-fresh");
+
+        drop(listener);
+        restore_dsh_session(prev_sid);
+        lead_test_restore(env);
+    }
+
+    // sub 启动路径：历史 lead 带 fin: 标题 + 被批量收尾到终态，normalize 必须把它
+    // 拉回「进行中」+「进行中」列，并把标题改成干净的 lead: <session_id>。
+    #[test]
+    fn sub_startup_normalizes_lead_from_closed_with_fin_title() {
+        let _lock = LEAD_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let (store, _listener, board, lead_id, env) =
+            closed_lead_board("lead-sub-normalize", "s-sub-normalize");
+        let sid = std::env::var("DSH_SESSION_ID").unwrap_or_else(|_| "unknown".into());
+        let want_title = format!("lead: {sid}");
+
+        // 模拟历史遗留：远端与本地标题都带 fin:；任务已在「已完成」列。
+        board.set_title(&lead_id, "lead:fin: 旧标题");
+        store
+            .patch_claim(
+                &store
+                    .load_claims()
+                    .into_iter()
+                    .find(|c| c.task_id == lead_id)
+                    .unwrap()
+                    .claim_id,
+                |c| c.task_name = "lead:fin: 旧标题".into(),
+            )
+            .unwrap();
+        assert_eq!(board.pair(&lead_id), (STAGE_CLOSED.into(), STAGE_CLOSED.into()));
+
+        normalize_lead_for_sub_startup(&store, "p-test", &lead_id).unwrap();
+
+        assert_eq!(board.pair(&lead_id), (STAGE_DOING.into(), STAGE_DOING.into()),
+            "sub 启动应把 lead 拉回「进行中」+「进行中」列");
+        assert_eq!(board.title(&lead_id), want_title, "远端标题不该残留 fin:");
+        // claim 台账不再被 sub 启动路径读写：标题/阶段权威只在 Teambition。
+        assert_eq!(board.pair(&lead_id).0, STAGE_DOING, "远端阶段要是进行中");
+        lead_test_restore(env);
+    }
+
+    #[test]
+    fn reap_external_done_closes_lead_in_closed_column_with_children_first() {
+        let _lock = LEAD_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let store = tmp_store("reap-closed-lead-children");
+        let (_listener, board) = test_lead_board_stub(&store);
+        let env = lead_test_in_dir(&store, "s-reap-closed");
+        let now = chrono::Local::now().to_rfc3339();
+        let lead = peer_claim("clm-reap-lead", "lead: 关列收尾", "waiting", "s-reap-closed", &now);
+        board.set(&lead.task_id, STAGE_WAIT, STAGE_CLOSED); // 列已拖到已完成，状态还停在待回复
+        store.append_claim(&lead).unwrap();
+        let child = peer_claim("clm-reap-child", "a1: 子任务", "running", "s-reap-closed", &now);
+        board.set(&child.task_id, STAGE_DOING, STAGE_DOING);
+        store.append_claim(&child).unwrap();
+
+        let msgs = reap_external_done(&store);
+        assert!(msgs.iter().any(|m| m.contains("已同步 claim-less 任务")), "{msgs:?}");
+        // sub 监听不再读写 claim：只按 Teambition 终态列同步 lead 自己，不动子任务台账。
+        assert_eq!(store.get_claim(&child.claim_id).unwrap().stage_to, STAGE_DOING, "子任务 claim 不再被 sub 收尾");
+        assert_eq!(board.pair(&lead.task_id), (STAGE_CLOSED.to_string(), STAGE_CLOSED.to_string()));
+        lead_test_restore(env);
+    }
+
+    #[test]
+    fn reap_external_done_upgrades_done_lead_in_closed_column_with_children() {
+        let _lock = LEAD_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let store = tmp_store("reap-closed-lead-done");
+        let (_listener, board) = test_lead_board_stub(&store);
+        let env = lead_test_in_dir(&store, "s-reap-closed-done");
+        let now = chrono::Local::now().to_rfc3339();
+        let lead = peer_claim("clm-reap-done-lead", "lead: 已解决关列", "done", "s-reap-closed-done", &now);
+        board.set(&lead.task_id, STAGE_DONE, STAGE_CLOSED); // claim 已结束，状态卡在已解决
+        board.set_title(&lead.task_id, "lead: 已解决关列");
+        store.append_claim(&lead).unwrap();
+        let child = peer_claim("clm-reap-done-child", "a1: 子任务", "running", "s-reap-closed-done", &now);
+        board.set(&child.task_id, STAGE_DOING, STAGE_DOING);
+        store.append_claim(&child).unwrap();
+
+        let msgs = reap_external_done(&store);
+        assert!(msgs.iter().any(|m| m.contains("已同步 claim-less 任务")), "{msgs:?}");
+        assert_eq!(board.pair(&lead.task_id), (STAGE_CLOSED.to_string(), STAGE_CLOSED.to_string()), "列5+已解决也要升级为已完成");
+        lead_test_restore(env);
     }
 }

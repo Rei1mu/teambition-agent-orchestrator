@@ -17,7 +17,7 @@ pub struct Row {
 }
 
 /// 扫目录列候选。不建项目、不写任何文件。
-/// 联网时会核对 Teambition 是否已有同名；连不上（或离线）标「未核对」，不拦流程。
+/// 联网时会核对 Teambition 是否已有同名；连不上标「未核对」，不拦流程。
 pub fn scan(store: &Store, dir: &Path, given: Option<&str>) -> Vec<Row> {
     let list = match given.map(str::trim).filter(|s| !s.is_empty()) {
         Some(n) => vec![crate::naming::Candidate {
@@ -27,23 +27,19 @@ pub fn scan(store: &Store, dir: &Path, given: Option<&str>) -> Vec<Row> {
         None => crate::naming::candidates(dir),
     };
 
-    let existing: Option<Vec<(String, String)>> = if store.load_config().offline() {
-        None
-    } else {
-        ops::Ctx::new(store.clone(), false)
-            .and_then(|mut c| c.list_projects())
-            .ok()
-            .map(|all| {
-                all.iter()
-                    .map(|p| (p.id.clone(), p.name.clone()))
-                    .collect()
-            })
-    };
+    let existing: Option<Vec<(String, String)>> = ops::Ctx::new(store.clone(), false)
+        .and_then(|mut c| c.list_projects())
+        .ok()
+        .map(|all| {
+            all.iter()
+                .map(|p| (p.id.clone(), p.name.clone()))
+                .collect()
+        });
 
     list.into_iter()
         .map(|c| {
             let mark = match &existing {
-                None => "未核对（连不上 Teambition / 离线）".to_string(),
+                None => "未核对（连不上 Teambition）".to_string(),
                 Some(all) => match all.iter().filter(|(_, n)| n == &c.name).count() {
                     0 => "Teambition 里没有，会新建".to_string(),
                     1 => "已有同名，会复用".to_string(),
@@ -66,7 +62,7 @@ pub struct Created {
     pub binding: PathBuf,
     pub entry: Option<PathBuf>,
     pub prompt: String,
-    /// 自动补齐 5 个中文看板列的结果（含新建了哪些、改名了哪些、失败原因）。
+    /// 自动补齐 6 个中文看板列（含「记忆」）的结果（新建/改名/失败原因）。
     pub tasklists: ops::TasklistResult,
 }
 
@@ -118,7 +114,7 @@ pub fn create(
                 .collect::<Vec<_>>(),
         );
     }
-    // 新版 MCP 有 task-list-create：复用上面这个 ctx 自动补齐 5 个中文列，不额外握手。
+    // 新版 MCP 有 task-list-create：复用上面这个 ctx 自动补齐 6 个中文列（含记忆），不额外握手。
     // 补不动（老服务端 / 没分组 / 接口拒）时 report() 会降级成项目链接 + 手动兜底步骤。
     let tasklists = ctx.ensure_tasklists(&p.id);
     let binding = ops::write_project_binding_at(dir, &p.id)?;

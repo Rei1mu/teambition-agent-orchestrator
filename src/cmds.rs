@@ -186,6 +186,67 @@ fn first_heading(body: &str) -> Option<String> {
 
 // 解析 --project：给了就用；没给走 .tba/project 绑定。
 // 两者都没有就报错——绝不猜项目，猜错会把任务领到别的项目里。
+// events 和对外参数都只使用 Teambition task_id。
+fn display_task_id(_store: &Store, task_id: &str) -> String {
+    task_id.to_string()
+}
+
+// 目标只接受 task_id 或本地 aN；不做旧 clm/claim_id 反查。
+fn resolve_task_target(store: &Store, target: &str) -> Result<String, String> {
+    let s = target.trim();
+    if s.is_empty() { return Err("任务 id 不能为空".into()); }
+    if let Some(task_id) = task_id_for_agent_tag(store, s) { return Ok(task_id); }
+    Ok(s.to_string())
+}
+
+// ask 省略 task_id 时从 DSH 会话上下文解析目标：子代理靠投影身份拿 aN 再查 tag-map，
+// lead 靠会话 + 项目读 lead-sessions 绑定。两路都只读，绝不新建 task。
+fn session_projection_file(dir: &std::path::Path, sid: &str) -> Option<std::path::PathBuf> {
+    let bare = sid.strip_prefix("session-").unwrap_or(sid);
+    [
+        dir.join(format!("{sid}.json")),
+        dir.join(format!("session-{bare}.json")),
+        dir.join(format!("{bare}.json")),
+    ]
+    .into_iter()
+    .find(|p| p.is_file())
+}
+
+// Some(Ok(task_id)) = 当前会话是子代理；Some(Err) = 子代理但没绑定；None = 不是子代理。
+fn subagent_task_for_session(
+    store: &Store,
+    projection_dir: &std::path::Path,
+    sid: &str,
+) -> Option<Result<String, String>> {
+    let file = session_projection_file(projection_dir, sid)?;
+    let text = std::fs::read_to_string(file).ok()?;
+    let v: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let label = v.pointer("/record/rows/subagent/val/identity/label")?.as_str()?;
+    let tag = tag_prefix_of_title(label)?;
+    Some(task_id_for_agent_tag(store, tag).ok_or_else(|| {
+        format!("当前子代理 {tag} 没有 task_id 绑定：请显式 tba ask <task_id> -q \"...\"")
+    }))
+}
+
+fn implicit_ask_target(store: &Store) -> Result<String, String> {
+    let sid = std::env::var("DSH_SESSION_ID")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let cwd = std::env::current_dir().ok()?.to_string_lossy().to_string();
+            bridge_session_id(&store.root, &cwd).ok()
+        })
+        .ok_or_else(|| "ask 省略 task_id 时拿不到当前会话（DSH_SESSION_ID 未设置且 bridge 不可用）".to_string())?;
+    if let Some(target) = subagent_task_for_session(store, &agent_map_cache_dir(), &sid) {
+        return target;
+    }
+    let project = resolve_project(None, None)?;
+    lead_task_id_for_session(store, &project, &sid).ok_or_else(|| {
+        format!("当前会话 {sid} 没有 lead task 绑定：先跑 tba lead start \"主题\"，或显式给 task_id")
+    })
+}
+
 fn resolve_project(project: Option<&str>, name: Option<&str>) -> Result<String, String> {
     if let Some(p) = project.map(str::trim).filter(|s| !s.is_empty()) {
         return Ok(p.to_string());
@@ -222,7 +283,7 @@ fn print_outcome(o: &WaitOutcome, cfg: &Config) -> bool {
             if *action == ReplyAction::Closed {
                 println!(
                     "收到回复 1（等了 {waited_secs} 秒）。任务「{}」已收尾：「{}」+ 看板列「{}」。",
-                    c.task_name, STAGE_DONE, cfg.tasklist_done
+                    c.task_name, STAGE_CLOSED, cfg.tasklist_closed
                 );
             } else {
                 println!(
@@ -248,7 +309,7 @@ fn print_outcome(o: &WaitOutcome, cfg: &Config) -> bool {
                 ReplyAction::Summarize => {
                     println!(
                         "用户要求先把这次的经验写进项目记忆：\n  tba memory --append --section 踩坑 \"...\"\n写完再进待回复：\n  tba ask {} --done",
-                        c.claim_id
+                        c.task_id
                     );
                 }
                 ReplyAction::Custom(n) => {
@@ -289,7 +350,7 @@ fn print_outcome(o: &WaitOutcome, cfg: &Config) -> bool {
             println!(
                 "已记进 `tba events`。常驻监听继续挂着（执行中也不停，直到你回 1）；\n\
                  处理完这一轮再挂一条 `tba wait {}` 等下一条回复，别等干完才 ask。",
-                c.claim_id
+                c.task_id
             );
             let _ = std::io::stdout().flush();
             false
@@ -335,7 +396,7 @@ fn run_wait_block(
             waited_secs,
         } => {
             // 进行中态（等手动收尾）vs 待回复态（等评论），提示要分开。
-            let where_ = if c.state == "waiting" {
+            let where_ = if c.stage_to == STAGE_WAIT {
                 format!("「{}」+ 看板列「{}」", STAGE_WAIT, cfg.tasklist_wait)
             } else {
                 format!("「{}」+ 看板列「{}」", STAGE_DOING, cfg.tasklist_claim)
@@ -347,18 +408,18 @@ fn run_wait_block(
             println!(
                 "继续等就再跑一次: tba wait {}\n\
                  （退出码 2 = --once 单轮到点，不是失败；常驻模式不会超时。）",
-                c.claim_id
+                c.task_id
             );
             // 退出码 2 = 超时（没回复/没收尾），agent 据此再等一轮。
             std::process::exit(2);
         }
         WaitOutcome::Gone {
             claim: c,
-            state,
+            stage,
             waited_secs,
         } => {
             println!(
-                "等了 {waited_secs} 秒，任务「{}」在别处被收尾了（{state}），不再等。",
+                "等了 {waited_secs} 秒，任务「{}」在别处被收尾了（{stage}），不再等。",
                 c.task_name
             );
             std::process::exit(3);
@@ -369,83 +430,261 @@ fn run_wait_block(
 // 回复监听已由 tba serve 的 WatchAggregator 统一托管（见 aggregator.rs）。
 // 旧的 per-claim detached `wait --listen` 进程已退役。
 
-// 裸 `tba sub` 的常驻监听：盯看板列「未完成」，有任务就领一条、打印简报、退出唤醒主代理。
-//
-// 唤醒靠「后台 job 跑完」这条 task-notification：空队列 / 待回复没处理 / 瞬时失败
-// 都只记日志、睡一轮继续等，进程不退出；只有真领到一条才返回（job 结束 → 唤醒）。
-// tba 自己调不了 DSH 的 subagent 工具，派活和待回复交互由主代理会话做。
+// 简报写入已移到 `task_new()`：tba task sub --tag aN --text ... 直接把完整简报写到
+// data/briefs/<task_id>.md；Teambition 备注回归纯报告槽。tba sub --tag 派活分支已删除。
+
+const SUB_LOCK_RETRIES: u32 = 3;
+const SUB_LOCK_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
+
+// 抢锁失败时做有界重试：并发启动时后一个 sub 可能先读到空/过期 PID，
+// 等前一个写完 PID 并退出后才能识别接管。只在失败分支重试，不提前写 PID、不删 .lock。
+fn acquire_sub_lock<F, S>(
+    store: &Store,
+    lock_path: &std::path::Path,
+    pid_path: &std::path::Path,
+    key: &str,
+    mut kill_old: F,
+    mut sleep: S,
+) -> Result<crate::store::MemoryLock, String>
+where
+    F: FnMut(&std::path::Path) -> bool,
+    S: FnMut(std::time::Duration),
+{
+    let mut last_err = String::new();
+    for attempt in 0..=SUB_LOCK_RETRIES {
+        if kill_old(pid_path) {
+            eprintln!("tba sub：已停掉同工作区的旧监听（{key}）。");
+            sleep(std::time::Duration::from_millis(300));
+        }
+        match store.try_lock_path(lock_path, "tba sub 监听") {
+            Ok(l) => return Ok(l),
+            Err(e) => {
+                last_err = e;
+                if attempt < SUB_LOCK_RETRIES {
+                    sleep(SUB_LOCK_RETRY_DELAY);
+                }
+            }
+        }
+    }
+    Err(last_err)
+}
+
+// serve_start 启动监听时把当前 DSH 进程 PID 放进环境变量。只有这一 host 拉起的
+// tba sub 会拿到标记；监听自己检测 host 消失后退出，不碰别的 DSH 实例/工作区。
+fn dsh_host_pid() -> Option<u32> {
+    let raw = std::env::var("TBA_DSH_HOST_PID").ok()?;
+    let pid = raw.trim().parse::<u32>().ok()?;
+    (pid > 0).then_some(pid)
+}
+
+#[cfg(windows)]
+extern "system" {
+    fn OpenProcess(
+        desired_access: u32,
+        inherit_handle: i32,
+        process_id: u32,
+    ) -> *mut std::ffi::c_void;
+    fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+    fn WaitForSingleObject(handle: *mut std::ffi::c_void, milliseconds: u32) -> u32;
+}
+
+#[cfg(windows)]
+fn process_is_alive(pid: u32) -> bool {
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x0000_1000;
+    const WAIT_OBJECT_0: u32 = 0;
+    const ERROR_INVALID_PARAMETER: i32 = 87;
+    unsafe {
+        let handle = OpenProcess(
+            SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+            0,
+            pid,
+        );
+        if handle.is_null() {
+            // PID 不存在（87）才判死；拒绝访问时宁可继续等，避免误退出。
+            return std::io::Error::last_os_error().raw_os_error() != Some(ERROR_INVALID_PARAMETER);
+        }
+        let signaled = WaitForSingleObject(handle, 0) == WAIT_OBJECT_0;
+        CloseHandle(handle);
+        !signaled
+    }
+}
+
+#[cfg(not(windows))]
+fn process_is_alive(pid: u32) -> bool {
+    std::path::Path::new(&format!("/proc/{pid}")).exists()
+}
+
+fn dsh_host_gone() -> bool {
+    dsh_host_pid().map(|pid| !process_is_alive(pid)).unwrap_or(false)
+}
+
+// 把大轮询间隔切成 1 秒小睡：host 一退出就尽早结束，不必等满一个轮询周期。
+// 返回 true 表示本监听该退出。
+fn sleep_watching_dsh_host(secs: u64) -> bool {
+    for _ in 0..secs {
+        if dsh_host_gone() {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_secs(1));
+    }
+    dsh_host_gone()
+}
+
+fn clear_own_pid_file(pid_path: &std::path::Path) {
+    if let Ok(s) = std::fs::read_to_string(pid_path) {
+        if s.trim().parse::<u32>().ok() == Some(std::process::id()) {
+            let _ = std::fs::remove_file(pid_path);
+        }
+    }
+}
+
+/// tba sub 启动路径专用：确保当前会话的 lead 任务，绝不无条件新建。
+/// 沿用既有判断：subagent_watch 先用 has_lead_task_for_session 决定要不要归档活动任务；
+/// bind_lead_task_id_checked 命中本会话绑定且远端还是未关闭的 lead 就复用，
+/// 只有绑定失效/任务已关闭才重建。标题统一由 lead_title() 生成 `lead: <DSH_SESSION_ID>`，
+/// 不走 `lead start`，也绝不把主题、项目名或 agent 名写进标题。
+/// sub 启动会话 id：env 优先；serve job 偶发不带 DSH_SESSION_ID 时按 cwd 问 bridge。
+/// 两处都没有就报错，绝不让 lead_title() 回退 "lead: unknown"。
+fn resolve_sub_startup_session_id(store: &Store) -> Result<String, String> {
+    if let Ok(s) = std::env::var("DSH_SESSION_ID") {
+        let s = s.trim();
+        if !s.is_empty() { return Ok(s.to_string()); }
+    }
+    let cwd = std::env::current_dir()
+        .map(|p| p.to_string_lossy().to_string())
+        .unwrap_or_default();
+    crate::ops::bridge_session_id(&store.root, &cwd).map_err(|e| {
+        format!("DSH_SESSION_ID 未设置且 bridge 取 sessionId 失败（{e}）：tba sub 需要会话 id 才能生成 lead: <session id> 标题（请用 serve_start 启动监听）")
+    })
+}
+
+fn ensure_lead_task_for_sub_startup(store: &Store, project_id: &str) -> Result<(String, bool), String> {
+    // 解析到的 sid 写回本进程 env：has_lead_task_for_session / bind_lead_task_id /
+    // normalize_lead_for_sub_startup 内部都按当前会话读同一个权威 sid。
+    let sid = resolve_sub_startup_session_id(store)?;
+    if std::env::var("DSH_SESSION_ID").map(|s| s.trim().is_empty()).unwrap_or(true) {
+        std::env::set_var("DSH_SESSION_ID", &sid);
+    }
+    let (lead_task_id, created) = bind_lead_task_id_checked(store, project_id)?;
+    // 复用已有 lead 时，历史任务可能残留 lead:fin: 标题或已被批量收尾到终态；
+    // 统一规整为「进行中」+「进行中」列 + 干净标题，再交给监听循环。
+    if let Err(e) = crate::ops::normalize_lead_for_sub_startup(store, project_id, &lead_task_id) {
+        eprintln!("tba sub：lead 任务规整失败（{lead_task_id}）：{e}");
+    }
+    eprintln!(
+        "tba sub：lead 任务 {lead_task_id}{}",
+        if created { "（新建）" } else { "（已校验远端并复用）" }
+    );
+    Ok((lead_task_id, created))
+}
+
+// 裸 `tba sub` 的常驻监听：只做队列维护（绑定 lead 任务 / 归一化未完成列 /
+// 把已完成态移入列5），不再领单条任务，也不再给主会话发 task-ready wake。
+// 回 9 的汇总 wake 由 aggregator 统一发，别在这里重复。
 fn subagent_watch(
     store: &Store,
     project_id: &str,
 ) -> Result<(), String> {
-    if store.load_config().offline() {
-        return Err(OFFLINE_ERR.to_string());
-    }
     // 固定间隔：裸命令最短，不塞轮询开关。
     let iv = store.load_config().wait_interval_secs.max(5);
     let agent = current_agent();
-    // 单例锁：同一 agent（会话）只能挂一个常驻监听。锁按 agent 分路径，
-    // 不同会话各挂各的不冲突。_lock 活到函数结束（含整个 loop），进程退出自动释放。
+    // 单例锁按「工作区 cwd 哈希 + agent」命名：不同工作区各挂各的 sub，互不干扰。
+    // 先清场：读锁文件里的旧 PID，是同工作区 tba sub 就杀掉，再抢锁占坑。
     let sub_dir = store.root.join("sub");
     if let Err(e) = std::fs::create_dir_all(&sub_dir) {
         return Err(format!("创建 tba sub 锁目录失败: {e}"));
     }
-    let _lock = match store.try_lock_path(
-        &sub_dir.join(format!("{agent}.lock")),
-        "tba sub 监听",
+    let key = crate::ops::sub_key(&agent);
+    let lock_path = sub_dir.join(format!("{key}.lock"));
+    let pid_path = sub_dir.join(format!("{key}.pid"));
+    let _lock = match acquire_sub_lock(
+        store,
+        &lock_path,
+        &pid_path,
+        &key,
+        kill_old_sub_by_pid,
+        std::thread::sleep,
     ) {
         Ok(l) => l,
-        Err(_) => {
-            eprintln!("tba sub：本会话已有一个监听在跑，退出。要重挂先停掉旧的。");
+        Err(e) => {
+            // 有界重试后仍被占：不误杀、不删锁，打印最后一次抢锁错误再退出。
+            eprintln!("tba sub：本工作区已有监听且无法接管（重试 {SUB_LOCK_RETRIES} 次仍失败：{e}），退出。要重挂先停掉旧的。");
             return Ok(());
         }
     };
+    // 把本进程 PID 写进独立 .pid 文件，供下一个 sub 抢占时识别。
+    // 不能写 .lock：LockFileEx 独占，别的句柄连读都被拒。
+    let _ = std::fs::write(&pid_path, std::process::id().to_string());
     eprintln!(
-        "tba sub 常驻监听已挂上：项目 {project_id} · 每 {iv} 秒查一次看板列「{STAGE_TODO}」；同时扫描列「{STAGE_DONE}」/「{STAGE_CLOSED}」同步误拖任务的状态与会话；空队列不退出，领到任务才唤醒。"
+        "tba sub 常驻监听已挂上：项目 {project_id} · 每 {iv} 秒维护一次队列（绑定 lead 任务 / 归一化未完成列 / 收尾已完成列）；不领单条任务、不发 task-ready wake。"
     );
-    loop {
-        // 常驻进程不走 cmds::run 的批量续命；自己每轮刷一次，
-        // 免得空队列挂久了把同会话的 running 任务误判成死会话回收。
-        store.beat_agent(&agent);
-        // 用户把活动任务拖进列4/5 = 明确收尾：同步状态 + 清等待/唤醒握手。
-        // 必须在 sweep 之前——被外部收尾的 waiting 任务否则会一直挂在聚合器里。
-        for m in reap_external_done(store) {
-            eprintln!("{m}");
-        }
-        // 没僵尸时 sweep 直接返回，不联网；有僵尸先退回列1，别让它占着队列。
-        for m in sweep(store, false).unwrap_or_default() {
-            eprintln!("{m}");
-        }
-        // sub 能让子代理并行处理，不被待回复任务拦住领新任务。
-        match classify_claim_result(claim(store, project_id, None, &agent, true)) {
-            SubPoll::Dispatch(c) => {
-                // 子代理干完要有 lead 任务承接汇报/收尾。用户没先跑 lead start 时
-                // 这里补一条（幂等），免得子代理问「跟谁汇报」时没人接。
-                match ensure_lead_for_session(store, &c.project_id) {
-                    Ok(true) => eprintln!(
-                        "tba sub：已自动建本会话 lead 任务（汇报/收尾用 `tba lead report`）。"
-                    ),
-                    Ok(false) => {}
-                    Err(e) => eprintln!("tba sub：自动建 lead 任务失败（不影响派活）：{e}"),
-                }
-                let skills = cached_skills(store, &c.project_id);
-                print!("{}", subagent_brief(store, &c, &c.task_name, &skills));
-                eprintln!(
-                    "已领到一条并生成子代理简报。后台 job 结束会唤醒主代理：读简报调 subagent 工具派活；派完再挂一条 `tba sub` 继续监听。"
-                );
-                let _ = std::io::stdout().flush();
-                return Ok(());
+    // 先解析会话 id（env 优先、缺失问 bridge）。没有 sid 就不归档、不建 lead，
+    // 只保持监听并明确打印 NONE，绝不产生 lead: unknown。
+    let session_ready = match resolve_sub_startup_session_id(store) {
+        Ok(sid) => {
+            if std::env::var("DSH_SESSION_ID").map(|s| s.trim().is_empty()).unwrap_or(true) {
+                std::env::set_var("DSH_SESSION_ID", &sid);
             }
-            SubPoll::Idle => {}
-            SubPoll::Paused(msg) => {
-                eprintln!("tba sub：有任务在等你回复，先处理待回复再领新任务。\n{msg}");
-            }
-            SubPoll::Retry(e) => {
-                eprintln!("tba sub：本轮查询失败：{e}");
+            true
+        }
+        Err(e) => {
+            println!("lead_task_id: NONE");
+            eprintln!("tba sub：解析会话 id 失败（继续监听）：{e}");
+            false
+        }
+    };
+    if session_ready {
+        // 启动顺序：先判断当前会话是否已有 lead task；没有才把活动任务批量挪到已完成列。
+        // 不按 session_id 过滤旧会话任务，也不再走旧会话快照后台线程。
+        if crate::ops::has_lead_task_for_session(store, project_id) {
+            eprintln!("tba sub：当前会话已有 lead task，跳过活动任务挪列。");
+        } else {
+            eprintln!("tba sub：当前会话没有 lead task，先把进行中/待回复/已解决任务挪到「已完成」列（不改状态）。");
+            for m in crate::ops::archive_active_tasks_to_closed_list(store, project_id) {
+                if !m.trim().is_empty() { eprintln!("tba sub：{m}"); }
             }
         }
-        std::thread::sleep(std::time::Duration::from_secs(iv));
+        // 再绑定/创建当前会话的 lead task，并把 task_id 明确打印出来。
+        match ensure_lead_task_for_sub_startup(store, project_id) {
+            Ok((lead_task_id, _created)) => {
+                println!("lead_task_id: {lead_task_id}");
+            }
+            Err(e) => {
+                println!("lead_task_id: NONE");
+                eprintln!("tba sub：确保 lead 任务失败（继续监听）：{e}");
+            }
+        }
     }
+    for m in normalize_unfinished_lists(store, project_id) {
+        if !m.trim().is_empty() { eprintln!("tba sub：{m}"); }
+    }
+    for m in close_done_tasks_to_closed_list(store, project_id) {
+        if !m.trim().is_empty() { eprintln!("tba sub：{m}"); }
+    }
+    // refresh_agents_at 只读写文件、不打印；失败也忽略，绝不挡住监听。
+    if let Ok(cwd) = std::env::current_dir() {
+        let _ = crate::ops::refresh_agents_at(&cwd, &crate::ops::entry_cmd(store), false);
+    }
+    loop {
+        if dsh_host_gone() {
+            eprintln!("tba sub：宿主 DSH 已退出，停止本工作区监听。");
+            clear_own_pid_file(&pid_path);
+            break;
+        }
+        // 心跳超时回收已取消：不再刷心跳，也不再 sweep 回滚 running 任务。
+        // 用户把活动任务拖进列4/5 = 明确收尾：同步状态 + 清等待/唤醒握手。
+        for m in reap_external_done(store) {
+            if !m.trim().is_empty() { eprintln!("tba sub：{m}"); }
+        }
+        // 不再领单条任务、不再发 task-ready wake；派活由主会话处理，回 9 汇总由 aggregator 发。
+        if sleep_watching_dsh_host(iv) {
+            eprintln!("tba sub：宿主 DSH 已退出，停止本工作区监听。");
+            clear_own_pid_file(&pid_path);
+            break;
+        }
+    }
+    Ok(())
 }
 
 // 通用能力的命令行入口。全是本地文件操作，不联网、不需要 token。
@@ -638,6 +877,15 @@ fn pick_name_interactive(rows: &[crate::create::Row]) -> Result<String, String> 
     Ok(t.to_string())
 }
 
+/// MCP server 默认关闭：profile 里的 mcp-tba 已禁用，源码这层兜底。
+/// 只有显式设置 TBA_ENABLE_MCP=1 才启动 serve；CLI 参数保持原样。
+const MCP_DISABLED_MESSAGE: &str =
+    "MCP 已禁用，请从 profile 移除 mcp-tba；如确需临时启用，设置 TBA_ENABLE_MCP=1";
+
+fn mcp_serve_enabled(flag: Option<&str>) -> bool {
+    flag == Some("1")
+}
+
 /// 给别的 agent 客户端手贴用的片段。command 同样用 exe 绝对路径：
 /// 宿主进程常常没刷新 PATH，裸 `tba.exe` 会起不来。
 /// 走 serde_json 生成，Windows 路径里的反斜杠才会正确转义。
@@ -786,6 +1034,13 @@ fn onboard(store: &Store) -> Result<(), String> {
     Ok(())
 }
 
+/// 手动清当前 DSH lead 会话上下文：只发 bridge 请求，不改任务状态。
+fn clear(store: &Store) -> Result<(), String> {
+    post_clear_request(&store.root)?;
+    println!("已请求清空当前 DSH lead 会话上下文");
+    Ok(())
+}
+
 /// go 发现当前工作区没有对应 Teambition 项目时的引导/接入。
 /// 用户已给名字（--name / --project）就一条龙建好并接着领；
 /// 没给名字只列候选、交用户拍板，agent 不自己起名。
@@ -862,63 +1117,7 @@ fn need_project_bootstrap(
     Ok(None)
 }
 
-/// 「去队列领一条任务 + 打开工文案」。
-/// Cmd::Go 和自举一条龙共用，避免两边行为漂移。
-fn claim_and_print(
-    store: &Store,
-    project: Option<&str>,
-    name: Option<&str>,
-    write_entry: bool,
-    guide_tasklists: bool,
-) -> Result<(), String> {
-    use std::io::Write;
-    match go(store, project, write_entry, guide_tasklists)? {
-        GoOutcome::NoBinding { cwd } => {
-            // 没绑定 / 项目查不到，都当成「这个工作区还没接上项目」。
-            // 用户已给名字（--name / --project）就一条龙建好接着领；
-            // 没给名字就列候选交用户拍板，agent 只给一条收尾命令，不自己起名。
-            println!("NO_BINDING {cwd}");
-            match need_project_bootstrap(store, project, name)? {
-                Some((pid, _)) => {
-                    // create() 已补过列、写过绑定，go 只管领任务，别再查第二遍。
-                    return claim_and_print(store, Some(pid.as_str()), None, false, false);
-                }
-                None => return Ok(()),
-            }
-        }
-        GoOutcome::NoProject { id, name: hint } => {
-            // 绑定还在、线上项目没了，也当成「这个工作区还没接上项目」重新引导。
-            println!(
-                "NO_PROJECT {}",
-                if id.is_empty() { &hint } else { &id }
-            );
-            match need_project_bootstrap(store, project, name)? {
-                Some((pid, _)) => {
-                    return claim_and_print(store, Some(pid.as_str()), None, false, false);
-                }
-                None => return Ok(()),
-            }
-        }
-        GoOutcome::Empty { project_name } => {
-            println!("EMPTY {project_name}");
-            eprintln!("队列空：列「{STAGE_TODO}」没有可领任务。停。");
-        }
-        GoOutcome::Claimed { text, entry, .. } => {
-            print!("{text}");
-            if let Some(p) = entry {
-                eprintln!("已补工作空间入口: {}", p.display());
-            }
-        }
-        GoOutcome::Blocked { msg } => {
-            println!("BLOCKED");
-            eprintln!("{msg}");
-            let _ = std::io::stdout().flush();
-            // 退出码 5 = 手上有没人接的「待回复」，先处理掉再来领。
-            std::process::exit(5);
-        }
-    }
-    Ok(())
-}
+
 
 /// 自举下半段：名字已经由用户拍板，一条命令做完 create + MCP + 领任务。
 /// 顺序上先写 MCP 再领任务：领任务可能 process::exit，得先把提示打出来。
@@ -940,18 +1139,18 @@ fn finish_bootstrap(
     if let Some(p) = &r.entry {
         println!("AGENTS.md 入口: {}", p.display());
     }
-    // 建/复用完就把项目链接和看板列结果给人。create() 已经自动补过 5 个中文列，
+    // 建/复用完就把项目链接和看板列结果给人。create() 已经自动补过 6 个中文列（含记忆），
     // 这里用它的结果，不再让 go() 查第二遍（guide_tasklists=false）。
     print!(
         "{}",
         crate::ops::tasklist_guidance(&r.project_id, &r.tasklists, true)
     );
 
-    // MCP 只是给「下一次会话」准备：写失败不能挡住接入和领任务。
+    // MCP 只是给「下一次会话」准备：写失败不能挡住接入。
     match mcp_install() {
         Ok(msg) => println!("\n[MCP] {msg}"),
         Err(e) => eprintln!(
-            "[MCP] 写配置失败（不影响接入和领任务）：{e}\n\
+            "[MCP] 写配置失败（不影响接入）：{e}\n\
              下次跑 `tba mcp --install` 可重试；其他客户端用 `tba mcp` 看片段。"
         ),
     }
@@ -960,11 +1159,14 @@ fn finish_bootstrap(
     // 用刚建/复用出来的项目 id，别让 go() 去读 cwd 的 .tba/project：
     // `--dir <别的目录>` 时绑定写在 dir，进程 cwd 里根本没有。
     // create() 已经在 dir 写过入口文件，这里 write_entry=false，别再往 cwd 补一份。
-    claim_and_print(store, Some(r.project_id.as_str()), None, false, false)
+    println!("\n===== 下一步 =====");
+    println!("用 `tba task list --project {}` 查 task_id；显式建任务用 `tba task sub --tag aN`，或 `tba sub` 裸监听。", r.project_id);
+    println!("tba 不再自动领任务。");
+    Ok(())
 }
 
 /// 无参数 + 没有 .tba/project 时的一次性自举卡。
-/// 交互终端：就地选号，一次做完 create + MCP + 领任务。
+/// 交互终端：就地选号，一次做完 create + MCP。
 /// agent（stdin 不是终端）：候选原样交给用户拍板，给一条收尾命令，绝不自己起名。
 fn auto_bootstrap(store: &Store) -> Result<(), String> {
     use std::io::IsTerminal;
@@ -978,7 +1180,7 @@ fn auto_bootstrap(store: &Store) -> Result<(), String> {
     if rows.is_empty() {
         println!("没扫到候选项目名。把情况交给用户，问一个名字，再只跑这一条：");
         println!("  tba create --name \"<用户给的名字>\" --go");
-        println!("（--go = 建项目 + 写 MCP 配置 + 当场领一条任务）");
+        println!("（--go = 建项目 + 写 MCP 配置；tba 不再自动领任务）");
         return Ok(());
     }
     println!("候选项目名（把这份原样交给用户拍板，不要自己挑）：");
@@ -994,11 +1196,217 @@ fn auto_bootstrap(store: &Store) -> Result<(), String> {
     // agent 场景：不能替用户拍板，给一条收尾命令把剩下的全做完。
     println!("\n用户选定后只跑这一条，剩下的全部做完：");
     println!("  tba create --name \"<选定的名字>\" --go");
-    println!("--go = 建/复用项目 + 补 7 状态 + 写绑定 + 写 MCP 配置 + 当场领一条任务。");
+    println!("--go = 建/复用项目 + 补 7 状态 + 写绑定 + 写 MCP 配置；tba 不再自动领任务。");
     println!("MCP 只对下一次会话生效；本次会话照样能用命令行干活。");
     Ok(())
 }
 
+/// 找 DSH 投影缓存目录：DSH_PROFILE_DIR 可能是 <root>/profiles/<name>，向上找含 storages/session_projcache 的祖先。
+fn agent_map_cache_dir() -> std::path::PathBuf {
+    let profile = std::env::var("DSH_PROFILE_DIR").unwrap_or_else(|_| {
+        std::path::PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default())
+            .join(".dsh")
+            .to_string_lossy()
+            .to_string()
+    });
+    let mut dir = std::path::PathBuf::from(profile);
+    loop {
+        let candidate = dir.join("storages").join("session_projcache").join("sessions");
+        if candidate.is_dir() { return candidate; }
+        if !dir.pop() { break; }
+    }
+    std::path::PathBuf::from(std::env::var("USERPROFILE").unwrap_or_default())
+        .join(".dsh/storages/session_projcache/sessions")
+}
+
+/// 模型价格指标短 key -> N（cache 命中价格 / 未命中输入价格，同币种相消）。
+/// 输出不含模型名/数字；无效 key fallback hy4flash（N=40）。
+const ADVICE_MODEL_N: &[(&str, u64)] = &[
+    ("hy4flash", 40), ("dsflash", 20), ("gpt-sol", 50), ("gpt-astra", 100),
+    ("gpt-luna", 100), ("claude-sonnet", 50), ("claude-opus", 50), ("claude-haiku", 100),
+];
+fn resolve_advice_n(cfg: &crate::config::Config) -> u64 {
+    let key = cfg.advice_model.trim();
+    ADVICE_MODEL_N.iter().find(|(k, _)| *k == key).map(|(_, n)| *n).unwrap_or(40)
+}
+
+/// 建议基于单轮等效成本，按配置模型的 N：eqN = cacheRead*N + uncached*1000。
+/// 阈值 10k/20k 对应 10_000_000/20_000_000；读不到 → unknown；数字只参与判定不打印。
+fn agent_map_advice(projection_dir: &std::path::Path, child_id: &str, n: u64) -> &'static str {
+    let p = projection_dir.join(format!("{child_id}.json"));
+    let text = match std::fs::read_to_string(&p) { Ok(s) => s, Err(_) => return "unknown (no usage data)" };
+    let v: serde_json::Value = match serde_json::from_str(&text) { Ok(v) => v, Err(_) => return "unknown (no usage data)" };
+    let Some(b) = v.pointer("/record/rows/tokenUsage/val/last/buckets") else { return "unknown (no usage data)" };
+    let read = b.get("cacheReadTokens").and_then(|x| x.as_u64());
+    let uncached = b.get("uncachedInputTokens").and_then(|x| x.as_u64());
+    let (Some(read), Some(uncached)) = (read, uncached) else { return "unknown (no usage data)" };
+    if read == 0 && uncached == 0 { return "unknown (no usage data)" }
+    let eqn = read.saturating_mul(n).saturating_add(uncached.saturating_mul(1000));
+    if eqn < 10_000_000 { "resume" } else if eqn < 20_000_000 { "cautious" } else { "rebuild" }
+}
+
+/// 主会话等效成本 >=20k（配置 N）时提醒 lead 新开会话；读不到不提醒。
+fn lead_session_needs_new_session(buckets: Option<&serde_json::Value>, n: u64) -> bool {
+    let Some(b) = buckets else { return false };
+    let read = b.get("cacheReadTokens").and_then(|x| x.as_u64());
+    let uncached = b.get("uncachedInputTokens").and_then(|x| x.as_u64());
+    let (Some(read), Some(uncached)) = (read, uncached) else { return false };
+    let eqn = read.saturating_mul(n).saturating_add(uncached.saturating_mul(1000));
+    eqn >= 20_000_000
+}
+
+/// 裸 sub 自动 clear：只看当前会话最近一次的未缓存输入 token，> 30k 才清。
+const AUTO_CLEAR_UNCACHED_INPUT_THRESHOLD: u64 = 30_000;
+fn current_session_needs_auto_clear(buckets: Option<&serde_json::Value>) -> bool {
+    let Some(b) = buckets else { return false };
+    b.get("uncachedInputTokens")
+        .and_then(|x| x.as_u64())
+        .map_or(false, |n| n > AUTO_CLEAR_UNCACHED_INPUT_THRESHOLD)
+}
+
+/// `tba agent-map`：派子代理前看本会话已有 aN 与建议。
+/// 数据源：DSH 投影缓存（不自己记账）。只输出任务名与建议，绝不打印 token 数字。
+fn agent_map(store: &Store) -> Result<(), String> {
+    let sid = std::env::var("DSH_SESSION_ID").unwrap_or_default();
+    let sid = sid.trim();
+    if sid.is_empty() {
+        return Err("DSH_SESSION_ID 未设置：agent-map 要读当前 DSH 会话投影，请在 DSH 会话里跑。".to_string());
+    }
+    let dir = agent_map_cache_dir();
+    if !dir.is_dir() {
+        return Err(format!("找不到 DSH 投影缓存目录: {}", dir.display()));
+    }
+    let file = session_projection_file(&dir, sid).ok_or_else(|| {
+        format!("找不到当前会话投影（sid={sid}），缓存目录: {}", dir.display())
+    })?;
+    let text = std::fs::read_to_string(file).map_err(|e| format!("读会话投影失败: {e}"))?;
+    let v: serde_json::Value = serde_json::from_str(&text).map_err(|e| format!("解析会话投影失败: {e}"))?;
+    let entries = v.pointer("/record/rows/subagentCatalog/val/head/values").and_then(|x| x.as_array());
+    println!("Session agents ({sid}):");
+    match entries {
+        Some(entries) if !entries.is_empty() => {
+            for e in entries {
+                let name = e.get("name").and_then(|x| x.as_str()).unwrap_or("agent-?");
+                let label = e.get("label").and_then(|x| x.as_str()).unwrap_or("(no label)");
+                let child = e.get("childId").and_then(|x| x.as_str()).unwrap_or("");
+                let advice = if child.is_empty() { "unknown (no usage data)" } else { agent_map_advice(&dir, child, resolve_advice_n(&store.load_config())) };
+                println!("{name}  {label}  advice: {advice}");
+            }
+        }
+        Some(_) => println!("(no agents yet)"),
+        None => println!("(no agent catalog available)"),
+    }
+    // 主会话成本偏高时追加一行提醒（不影响 advice 集合，读不到就静默）。
+    if lead_session_needs_new_session(v.pointer("/record/rows/tokenUsage/val/last/buckets"), resolve_advice_n(&store.load_config())) {
+        println!("Lead session: new session advised");
+    }
+    Ok(())
+}
+/// 查当前 sid 的 bridge 进程 PID（脚本 Test-ExeMarker 用同一 needle）。有就返回 PID。
+fn find_dsh_bridge_pid(sid: &str) -> Option<u32> {
+    let needle = format!("mortis-session-bridge.mjs --session-id {sid}");
+    let ps = format!(
+        "Get-CimInstance Win32_Process -Filter \"Name='node.exe'\" | Where-Object {{ $_.CommandLine -and $_.CommandLine.Contains('{needle}') }} | Select-Object -First 1 -ExpandProperty ProcessId"
+    );
+    let mut cmd = std::process::Command::new("powershell.exe");
+    cmd.args(["-NoProfile", "-Command", &ps]);
+    crate::proc::hide(&mut cmd);
+    let out = cmd.output().ok()?;
+    let s = String::from_utf8_lossy(&out.stdout);
+    s.lines()
+        .map(|l| l.trim())
+        .find(|l| !l.is_empty())?
+        .parse::<u32>()
+        .ok()
+}
+
+/// koishi-mortis 仓库根目录。优先级：TBA_MORTIS_REPO > config.toml mortis_repo > 报错。
+fn resolve_mortis_repo(store: &Store) -> Result<String, String> {
+    if let Ok(v) = std::env::var("TBA_MORTIS_REPO") {
+        let v = v.trim().to_string();
+        if !v.is_empty() {
+            return Ok(v);
+        }
+    }
+    let cfg = store.load_config();
+    let v = cfg.mortis_repo.trim().to_string();
+    if !v.is_empty() {
+        return Ok(v);
+    }
+    Err(
+        "未配置 mortis 仓库路径。用 `tba config --mortis-repo <仓库目录>` 持久配置，\
+         或临时设环境变量 TBA_MORTIS_REPO=<仓库目录>（优先级更高）。".to_string(),
+    )
+}
+
+/// node.exe 路径。优先级：TBA_MORTIS_NODE > config mortis_node > Program Files > PATH > 报错。
+fn resolve_mortis_node(store: &Store) -> Result<String, String> {
+    if let Ok(v) = std::env::var("TBA_MORTIS_NODE") {
+        let v = v.trim().to_string();
+        if !v.is_empty() {
+            return Ok(v);
+        }
+    }
+    let cfg = store.load_config();
+    let v = cfg.mortis_node.trim().to_string();
+    if !v.is_empty() {
+        return Ok(v);
+    }
+    let pf = r"C:\Program Files\nodejs\node.exe";
+    if std::path::Path::new(pf).is_file() {
+        return Ok(pf.to_string());
+    }
+    // PATH 兜底：逐个目录找 node.exe。
+    if let Ok(path) = std::env::var("PATH") {
+        for dir in path.split(';') {
+            let candidate = std::path::Path::new(dir.trim()).join("node.exe");
+            if candidate.is_file() {
+                return Ok(candidate.to_string_lossy().to_string());
+            }
+        }
+    }
+    Err("找不到 node.exe。用 `tba config --mortis-node <node.exe 路径>` 或 TBA_MORTIS_NODE 指定。".to_string())
+}
+
+/// 查已有的 `tba sub` 进程（命令行含空格 sub，排除 serve / mortis）。有就返回 PID。
+fn find_tba_sub_pid() -> Option<u32> {
+    let ps = "Get-CimInstance Win32_Process -Filter \"Name='tba.exe'\" | Where-Object { $_.CommandLine -and $_.CommandLine.Contains(' sub') -and -not $_.CommandLine.Contains(' serve') -and -not $_.CommandLine.Contains(' mortis') } | Select-Object -First 1 -ExpandProperty ProcessId";
+    let mut cmd = std::process::Command::new("powershell.exe");
+    cmd.args(["-NoProfile", "-Command", ps]);
+    crate::proc::hide(&mut cmd);
+    let out = cmd.output().ok()?;
+    let s = String::from_utf8_lossy(&out.stdout);
+    s.lines()
+        .map(|l| l.trim())
+        .find(|l| !l.is_empty())?
+        .parse::<u32>()
+        .ok()
+}
+
+
+// 抢占同工作区的旧 sub：从独立 PID 文件读出 PID，确认是 tba.exe sub 后杀掉。
+// PID 不能写进 .lock（LockFileEx 独占，别的句柄连读都被拒），故单独放 .pid。
+// 不同工作区 key 不同，不会误杀别的项目。
+fn kill_old_sub_by_pid(pid_path: &std::path::Path) -> bool {
+    let Ok(s) = std::fs::read_to_string(pid_path) else { return false };
+    let Ok(pid) = s.trim().parse::<u32>() else { return false };
+    if pid == 0 || pid == std::process::id() { return false; }
+    // 确认活着且确实是 tba.exe sub，避免 PID 复用误杀别的进程。
+    let ps = format!(
+        "$p = Get-CimInstance Win32_Process -Filter \"ProcessId={pid}\"; if ($p -and $p.Name -eq 'tba.exe' -and $p.CommandLine -match '\\bsub\\b' -and $p.CommandLine -notmatch ' serve' -and $p.CommandLine -notmatch ' mortis') {{ 'yes' }}"
+    );
+    let mut cmd = std::process::Command::new("powershell.exe");
+    cmd.args(["-NoProfile", "-Command", &ps]);
+    crate::proc::hide(&mut cmd);
+    let out = match cmd.output() { Ok(o) => o, Err(_) => return false };
+    if String::from_utf8_lossy(&out.stdout).trim() != "yes" { return false; }
+    let kill = format!("Stop-Process -Id {pid} -Force -ErrorAction SilentlyContinue");
+    let mut k = std::process::Command::new("powershell.exe");
+    k.args(["-NoProfile", "-Command", &kill]);
+    crate::proc::hide(&mut k);
+    let _ = k.output();
+    true
+}
 pub fn run() -> Result<(), String> {
     let store = Store::new();
     store.ensure_dirs()?;
@@ -1023,11 +1431,11 @@ pub fn run() -> Result<(), String> {
         Some(c) => c,
         None => {
             if crate::ops::read_project_binding().is_some() {
-                Cmd::Go {
+                Cmd::Subagent {
+                    target: None,
                     project: None,
                     name: None,
-                    no_entry: false,
-                    off: false,
+                    agent_tag: None,
                     task: Vec::new(),
                 }
             } else {
@@ -1058,6 +1466,7 @@ pub fn run() -> Result<(), String> {
             // - 项目接入链路（create / ensure-project / prompt --init）只连 Teambition，
             //   不需要 but.exe。没装 GitButler 的设备正是最需要接入的设备，拦住等于死锁。
             | Cmd::Doctor
+            | Cmd::AgentMap
             | Cmd::Git { .. }
             | Cmd::Create { .. }
             | Cmd::Refresh { .. }
@@ -1069,6 +1478,7 @@ pub fn run() -> Result<(), String> {
             // 设备接入是「什么都没装」时跑的第一条命令，缺 but.exe 更不能被拦。
             | Cmd::Onboard
             | Cmd::Ui
+            | Cmd::Mortis
     );
     if !gb_exempt && std::env::var("TBA_SKIP_GITBUTLER").is_err() {
         let gb = crate::gitbutler::detect(&store);
@@ -1087,6 +1497,14 @@ pub fn run() -> Result<(), String> {
     }
 
     match cmd {
+        Cmd::LeadMirror { session_id, file } => {
+            let text = std::fs::read_to_string(&file)
+                .map_err(|e| format!("读 {file} 失败: {e}"))?;
+            let _ = crate::ops::lead_mirror(&store, &session_id, &text);
+        }
+        Cmd::LeadUsage { session_id, content, usage } => {
+            let _ = crate::ops::lead_usage(&store, &session_id, &content, &usage);
+        }
         Cmd::GitButler { action, path } => match action.as_str() {
             "set" => {
                 let p = path.ok_or("要指定 --path <but.exe 路径，或它所在目录>")?;
@@ -1140,9 +1558,10 @@ pub fn run() -> Result<(), String> {
         Cmd::Logout => {
             crate::oauth::logout(&store)?;
         }
-        Cmd::Config { show, url, tool } => {
+        Cmd::Config { show, url, tool, mortis_script, mortis_repo, mortis_node, advice_model } => {
             let mut cfg = store.load_config();
-            let switched = url.is_some() || tool.is_some();
+            let switched = url.is_some() || tool.is_some() || mortis_script.is_some()
+                || mortis_repo.is_some() || mortis_node.is_some() || advice_model.is_some();
             if let Some(t) = tool {
                 let t = t.trim().to_string();
                 cfg.tool_path = t.clone();
@@ -1151,6 +1570,46 @@ pub fn run() -> Result<(), String> {
                     println!("tool_path 已清空，文案改回用当前 exe 的真实路径。");
                 } else {
                     println!("tool_path 已设为: {t}（文案里的命令都会写这个路径）");
+                }
+            }
+            if let Some(s) = mortis_script {
+                let s = s.trim().to_string();
+                cfg.mortis_script = s.clone();
+                store.save_config(&cfg)?;
+                if s.is_empty() {
+                    println!("mortis_script 已清空。");
+                } else {
+                    println!("mortis_script 已设为: {s}（legacy，tba mortis 已不再使用）");
+                }
+            }
+            if let Some(s) = mortis_repo {
+                let s = s.trim().to_string();
+                cfg.mortis_repo = s.clone();
+                store.save_config(&cfg)?;
+                if s.is_empty() {
+                    println!("mortis_repo 已清空。");
+                } else {
+                    println!("mortis_repo 已设为: {s}");
+                }
+            }
+            if let Some(s) = mortis_node {
+                let s = s.trim().to_string();
+                cfg.mortis_node = s.clone();
+                store.save_config(&cfg)?;
+                if s.is_empty() {
+                    println!("mortis_node 已清空（恢复自动探测）。");
+                } else {
+                    println!("mortis_node 已设为: {s}");
+                }
+            }
+            if let Some(s) = advice_model {
+                let s = s.trim().to_string();
+                cfg.advice_model = if s.is_empty() { "hy4flash".to_string() } else { s.clone() };
+                store.save_config(&cfg)?;
+                if s.is_empty() {
+                    println!("advice_model 已恢复默认: hy4flash");
+                } else {
+                    println!("advice_model 已设为: {}", cfg.advice_model);
                 }
             }
             if let Some(u) = url {
@@ -1196,23 +1655,38 @@ pub fn run() -> Result<(), String> {
                         &cfg.tool_path
                     }
                 );
+                println!(
+                    "mortis_script: {} (legacy, unused)",
+                    if cfg.mortis_script.is_empty() {
+                        "(未设)"
+                    } else {
+                        &cfg.mortis_script
+                    }
+                );
+                println!(
+                    "mortis_repo:   {}",
+                    if cfg.mortis_repo.is_empty() {
+                        "(未设，用 TBA_MORTIS_REPO 环境变量指定)"
+                    } else {
+                        &cfg.mortis_repo
+                    }
+                );
+                println!(
+                    "mortis_node:   {}",
+                    if cfg.mortis_node.is_empty() {
+                        "(未设，自动探测)"
+                    } else {
+                        &cfg.mortis_node
+                    }
+                );
+                println!(
+                    "advice_model:  {}",
+                    if cfg.advice_model.is_empty() { "hy4flash (默认)" } else { &cfg.advice_model }
+                );
                 println!("\n配置文件: {}", store.root.join("config.toml").display());
             }
         }
         Cmd::Projects => {
-            // 离线：读上次同步下来的项目列表（缓存由在线时的 projects / 窗口自动写）。
-            if store.load_config().offline() {
-                let list = store.load_projects_cache();
-                if list.is_empty() {
-                    eprintln!(
-                        "离线模式：本地还没有项目缓存。联网跑一次 `tba projects` 就会存下来。"
-                    );
-                }
-                for (id, name) in &list {
-                    println!("{id}\t{name}");
-                }
-                return Ok(());
-            }
             let mut ctx = Ctx::new(store.clone(), false)?;
             let projects = ctx.list_projects()?;
             store.save_projects_cache(
@@ -1244,6 +1718,7 @@ pub fn run() -> Result<(), String> {
             cfg.tasklist_wait = DEFAULT_TASKLIST_WAIT.to_string();
             cfg.tasklist_done = DEFAULT_TASKLIST_DONE.to_string();
             cfg.tasklist_closed = DEFAULT_TASKLIST_CLOSED.to_string();
+            cfg.tasklist_memory = DEFAULT_TASKLIST_MEMORY.to_string();
             store.save_config(&cfg)?;
 
             let mut ctx = Ctx::new(store.clone(), false)?;
@@ -1267,10 +1742,10 @@ pub fn run() -> Result<(), String> {
                 println!("  {}\t{}{}", s.id, s.name, tag);
             }
 
-            // 看板列：新版 MCP 有 task-list-create，复用同一个 ctx 自动补齐 5 个中文列，
+            // 看板列：新版 MCP 有 task-list-create，复用同一个 ctx 自动补齐 6 个中文列（含记忆），
             // 不再让人去网页手动建。补不动（老服务端 / 没分组 / 接口拒）才降级成
             // 「项目链接 + 手动补列」引导。和 create / go 共用一份，说法不漂移。
-            // 查询失败不算「一列都没有」，别拿一次接口失败误导人去重建 5 列。
+            // 查询失败不算「一列都没有」，别拿一次接口失败误导人去重建 6 列。
             let r = ctx.ensure_tasklists(&project);
             print!("{}", crate::ops::tasklist_guidance(&project, &r, true));
         }
@@ -1304,9 +1779,13 @@ pub fn run() -> Result<(), String> {
                 .filter(|s| !s.trim().is_empty())
                 .unwrap_or_else(cwd_name);
             let (p, created) = ctx.ensure_project(Some(want.as_str()), project.as_deref(), true)?;
-            // 补齐 5 阶段 + 记忆状态，都幂等。
-            ctx.ensure_stages(&p.id)?;
+            // 补齐 5 阶段 + skill/记忆两个用途状态 + 6 个中文看板列（含记忆列），都幂等。
+            let stages = ctx.ensure_stages(&p.id)?;
+            for aux in [SKILL_STATE, MEMORY_STATE] {
+                let _ = ctx.ensure_state(&p.id, aux);
+            }
             let mem = ctx.ensure_state(&p.id, MEMORY_STATE)?;
+            let tasklists = ctx.ensure_tasklists(&p.id);
             // 记本地绑定：之后 tb prompt 不带 --project 也能认出本项目。
             let bound = write_project_binding(&p.id)?;
             // 刷新本地项目缓存：GUI 启动先用它秒开；点「刷新」还会重新拉。
@@ -1323,8 +1802,10 @@ pub fn run() -> Result<(), String> {
                 p.name,
                 if created { "（新建）" } else { "（复用）" }
             );
+            println!("工作流状态: {} 个已补齐", stages.len());
             println!("记忆状态: {} ({})", mem.name, mem.id);
             println!("本地绑定: {}", bound.display());
+            print!("{}", crate::ops::tasklist_guidance(&p.id, &tasklists, true));
             println!("下一步: tb prompt --project {}", p.id);
         }
         Cmd::Create {
@@ -1356,7 +1837,7 @@ pub fn run() -> Result<(), String> {
             if dry {
                 println!("\n--dry：只列候选。没有创建项目，也没有写任何文件。");
                 println!("拍板后跑：tba create --name \"<选定的名字>\" --dir \"{}\"", target.display());
-                println!("要顺手写 MCP 配置并当场领任务，加 --go。");
+                println!("要顺手写 MCP 配置，加 --go。");
                 return Ok(());
             }
 
@@ -1367,27 +1848,15 @@ pub fn run() -> Result<(), String> {
             };
             println!("\n已选项目名: {picked}");
             if go {
-                // 自举一条龙：建项目 + 写 MCP + 当场领任务。
-                // 留在 Create 分支内部调用，天然走 Create 的 GitButler 豁免，
-                // 全新设备缺 but.exe 也不会被「领任务」这一环拦住。
+                // 自举一条龙：建项目 + 写 MCP。tba 不再自动领任务。
+                // 留在 Create 分支内部调用，天然走 Create 的 GitButler 豁免。
                 return finish_bootstrap(&store, &target, &picked, project.as_deref());
             }
             let r = crate::create::create(&store, &target, &picked, project.as_deref())?;
             print!("{}", r.report());
         }
         Cmd::Skills { project } => {
-            // 离线：读项目能力的本地缓存（在线 list_skills 每次都会写一份）。
-            let skills = if store.load_config().offline() {
-                let cached = crate::ops::cached_skills(&store, &project);
-                if cached.is_empty() {
-                    eprintln!(
-                        "离线模式：这个项目还没有能力缓存。联网打开一次（或跑 `tba skills --project {project}`）就会存下来。"
-                    );
-                }
-                cached
-            } else {
-                list_skills(&store, &project)?
-            };
+            let skills = list_skills(&store, &project)?;
             let switches = store.load_switches();
             let sw = switches.get(&project).cloned().unwrap_or_default();
             if skills.is_empty() {
@@ -1406,12 +1875,7 @@ pub fn run() -> Result<(), String> {
         Cmd::Skill { name, project } => {
             // 按需读取：agent 文案里只列 skill 名字，用到哪个才来读哪个，
             // 不再把全部 skill 全文塞进文案（那是文案 token 的最大头）。
-            // 离线时读缓存——文案里写的就是 `tba skill <名字>`，断网也得能拿到正文。
-            let skills = if store.load_config().offline() {
-                crate::ops::cached_skills(&store, &project)
-            } else {
-                list_skills(&store, &project)?
-            };
+            let skills = list_skills(&store, &project)?;
             let k = skills
                 .iter()
                 .find(|k| k.name == name)
@@ -1552,98 +2016,21 @@ pub fn run() -> Result<(), String> {
             if let Some(c) = store.find_active_claim(&task_id) {
                 println!(
                     "本地台账:  {} / {} / 心跳 {}",
-                    c.claim_id,
-                    c.state,
+                    c.task_id,
+                    c.stage_to,
                     c.heartbeat()
                 );
             }
         }
-        Cmd::Go {
-            project,
-            name,
-            no_entry,
-            off,
-            task,
-        } => {
-            use std::io::Write;
-            // 跟了文字又不带 --off：在 Teambition 新建一条任务（标题=文字），
-            // 置「进行中」+ 看板列「进行中」。多词直接写，不用引号。
-            // 例：tba go 把侧栏改窄一点
-            if !off && !task.is_empty() {
-                let desc = task.join(" ");
-                let pid = resolve_project(project.as_deref(), name.as_deref())?;
-                let r = start(&store, &pid, desc.trim(), "", &current_agent())?;
-                for w in &r.warnings {
-                    eprintln!("警告: {w}");
-                }
-                println!("已新建任务并开工：");
-                println!("task_id:   {}", r.claim.task_id);
-                println!("task_name: {}", r.claim.task_name);
-                println!("project:   {}", r.claim.project_id);
-                println!("链接:      {}", crate::ops::task_url(&r.claim.task_id));
-                println!("状态:      未完成 -> 进行中（看板列「进行中」）");
-                if r.existed {
-                    println!("（同名任务已开工，复用原 claim）");
-                }
-                let _ = std::io::stdout().flush();
-                return Ok(());
-            }
-            // 项目从本地绑定 + 项目缓存解析，能力读本地缓存，
-            // `-off` 后面那句话就是本次任务。
-            if off {
-                let desc = task.join(" ");
-                // --project 给了就用它（能带出项目能力和编译参数），没给就按本地绑定。
-                let pid = project
-                    .clone()
-                    .or_else(read_project_binding)
-                    .unwrap_or_default();
-                let cached = store.load_projects_cache();
-                let pname = if pid.is_empty() {
-                    std::env::current_dir()
-                        .ok()
-                        .and_then(|d| {
-                            d.file_name().map(|n| n.to_string_lossy().to_string())
-                        })
-                        .unwrap_or_else(|| "当前目录".to_string())
-                } else {
-                    cached
-                        .iter()
-                        .find(|(id, _)| id == &pid)
-                        .map(|(_, n)| n.clone())
-                        .unwrap_or_else(|| "未命名项目".to_string())
-                };
-                let skills = if pid.is_empty() {
-                    Vec::new()
-                } else {
-                    cached_skills(&store, &pid)
-                };
-                let draft = if desc.trim().is_empty() {
-                    None
-                } else {
-                    // 复用 draft_for_mode 的标题提取，但**不落盘**：
-                    // 直连模式没必要在 data/tasks/ 下留一个没人会读的正文文件。
-                    draft_for_mode(&store, &desc, CopyMode::ThisTask).map(|mut d| {
-                        d.body_path.clear();
-                        d
-                    })
-                };
-                print!(
-                    "{}",
-                    direct_prompt(&store, &pid, &pname, &skills, draft.as_ref())
-                );
-                eprintln!(
-                    "直连模式（--off）：没领任务、没写 Teambition。有疑问直接在对话里问用户，干完直接说结论。"
-                );
-                let _ = std::io::stdout().flush();
-                return Ok(());
-            }
-            claim_and_print(&store, project.as_deref(), name.as_deref(), !no_entry, true)?;
+        Cmd::Go { .. } => {
+            eprintln!("tba go 已废弃：改用 `tba sub`（裸监听）或 `tba task sub --tag aN`（建任务）。");
+            return Ok(());
         }
         Cmd::Subagent { target, project, name, agent_tag, task } => {
             use std::io::Write;
             // 跟了文字：新建一条任务并开工，不再派子代理。
             // 标题即文字，置「进行中」+ 看板列「进行中」。
-            // 给了 --agent-tag 时，标题直接写 `agent-N:` 前缀（建任务模式以前会忽略这个
+            // 给了 --agent-tag 时，标题直接写 `aN:` 前缀（建任务模式以前会忽略这个
             // 参数，用户踩过坑），并把 tag 记进 claim.note 供收尾识别。
             if !task.is_empty() {
                 let desc = task.join(" ");
@@ -1653,59 +2040,63 @@ pub fn run() -> Result<(), String> {
                     .unwrap_or_else(|| desc.trim().to_string());
                 let pid = resolve_project(project.as_deref(), name.as_deref())?;
                 let r = start(&store, &pid, &desc, "", &current_agent())?;
-                if let Some(tag) = agent_tag.as_deref() {
+                let (final_claim, reused) = if let Some(tag) = agent_tag.as_deref() {
                     if !tag.trim().is_empty() {
-                        store.patch_claim(&r.claim.claim_id, |c| c.note = tag.trim().to_string())?;
+                        apply_agent_tag_reuse(&store, &r.claim, tag)?
+                    } else {
+                        (r.claim.clone(), false)
                     }
-                }
+                } else {
+                    (r.claim.clone(), false)
+                };
                 for w in &r.warnings {
                     eprintln!("警告: {w}");
                 }
+                println!(
+                    "action: {}",
+                    if reused {
+                        "reused (已有活动任务)".to_string()
+                    } else {
+                        "created".to_string()
+                    }
+                );
                 println!("已新建任务并开工：");
-                println!("task_id:   {}", r.claim.task_id);
-                println!("task_name: {}", r.claim.task_name);
-                println!("project:   {}", r.claim.project_id);
-                println!("链接:      {}", crate::ops::task_url(&r.claim.task_id));
+                println!("task_id:   {}", final_claim.task_id);
+                println!("task_name: {}", final_claim.task_name);
+                println!("project:   {}", final_claim.project_id);
+                println!("链接:      {}", crate::ops::task_url(&final_claim.task_id));
                 println!("状态:      未完成 -> 进行中（看板列「进行中」）");
                 if r.existed {
                     println!("（同名任务已开工，复用原 claim）");
                 }
-                eprintln!("（建任务模式：没派子代理、没挂监听。要派子代理给已有任务就 `tba sub <claim/链接>`，或裸 `tba sub` 常驻监听领新任务。）");
+                eprintln!("（建任务模式：没派子代理、没挂监听。要派子代理给已有任务就 `tba sub <task_id/链接>`；裸 `tba sub` 只做队列维护。）");
                 let _ = std::io::stdout().flush();
                 return Ok(());
             }
-            // target 给了：派一条「已领」的任务（claim_id 或 task id）。
-            // 没给：裸命令常驻监听「未完成」列，有任务才领。
-            let claim = if let Some(t) = &target {
-                let t = t.trim();
-                let claims = store.active_claims();
-                // 1) 直接是 claim_id
-                if let Some(c) = claims.iter().find(|c| c.claim_id == t) {
-                    c.clone()
-                } else {
-                    // 2) 任务链接 / 裸 task id：去掉链接前缀和查询串
-                    let tid = t
-                        .trim_start_matches("https://www.teambition.com/task/")
-                        .split(['?', '#'])
-                        .next()
-                        .unwrap_or(t)
-                        .to_string();
-                    claims
-                        .iter()
-                        .find(|c| c.task_id == tid)
-                        .cloned()
-                        .ok_or_else(|| {
-                            format!(
-                                "找不到 claim_id 为「{t}」或 task_id 为「{tid}」的已领任务。先 `tba go` 或 `tba take <任务链接>` 领任务，再派子代理。"
-                            )
-                        })?
+            // 派活分支已删除：`tba sub <id> --tag aN` 和 `tba sub <id>` 单条派活都退役。
+            // 简报由 `tba task sub --tag aN --text ...` 落到本地 briefs/<task_id>.md，DISPATCH 也从 task new 出。
+            if agent_tag.as_deref().map(str::trim).filter(|s| !s.is_empty()).is_some() {
+                return Err(
+                    "`tba sub <id> --tag aN` 派活分支已删除。改用 `tba task sub --tag aN --text \"简报\"`，bridge 自动激活 subagent；stdout 的 `DISPATCH aN <task_id>` 只作日志。".to_string(),
+                );
+            }
+            // target 给了：旧的按 task_id 单条派活路径已退役，只校验参数后给指引。
+            // 没给：裸命令常驻监听，只做队列维护。
+            if let Some(t) = &target {
+                let tid = parse_task_ref(t.trim());
+                if tid.is_empty() {
+                    return Err("要给 task_id 或任务链接：tba sub <task_id>".into());
                 }
-            } else {
-                // 裸 `tba sub`：常驻监听「未完成」列。空队列继续等，领到才退出唤醒。
-                // 简报由 subagent_watch 打印后返回，不走下面单次派发的打印。
+                return Err(format!(
+                    "`tba sub <task_id>` 单条派活已退役（任务 {tid}）。派活走 `tba task sub --tag aN --text \"简报\"`，bridge 自动激活 subagent；stdout 的 `DISPATCH aN <task_id>` 只作日志。"
+                ));
+            }
+            {
+                // 裸 `tba sub`：常驻监听「未完成」列。空队列、领到任务后都不退出。
+                // 简报已在建任务时写到本地 briefs/<task_id>.md，由 bridge 读出注入；不走下面单次派发的打印。
                 // 没绑定项目（也没指定）时先走引导/接入：有名字就建好项目再监听，
                 // 没名字就列候选交用户拍板。绝不自己起名、不盲目长挂空等。
-                // 只做只读探测，不能像 go() 那样顺手领一条任务——sub 只监听不预领。
+                // 只做只读探测，sub 只做队列维护，不自动领任务。
                 if project.as_deref().map(str::trim).unwrap_or("").is_empty()
                     && read_project_binding().is_none()
                 {
@@ -1720,44 +2111,70 @@ pub fn run() -> Result<(), String> {
                 let pid = resolve_project(project.as_deref(), name.as_deref())?;
                 subagent_watch(&store, &pid)?;
                 return Ok(());
-            };
-            // 主代理给了子代理序号（如 agent-21）就落标记：写 claim.note、
-            // 把 Teambition 标题改成 `agent-21:原标题`（永久保留）。
-            if let Some(tag) = agent_tag.as_deref() {
-                apply_agent_tag(&store, &claim, tag)?;
             }
-            // 任务正文：派已领任务时走离线——台账里的 task_name 即标题，
-            // 正文由子代理按 task_id 链接自己读（见简报末尾），避免为取正文联网。
-            // 领新任务时 go() 已经联网，这里沿用同一条 claim，不二次联网。
-            let skills = cached_skills(&store, &claim.project_id);
-            print!("{}", subagent_brief(&store, &claim, &claim.task_name, &skills));
-            eprintln!(
-                "已生成子代理简报。主代理读这份简报、调 subagent 工具派活；干完按末尾指引收尾（不要自己 done）。"
-            );
-            let _ = std::io::stdout().flush();
         }
-        Cmd::Claim { project, name } => {
-            let project = resolve_project(project.as_deref(), None)?;
-            // 领之前先回收死会话，别让一个已经不存在的会话占着任务。
-            for m in sweep(&store, false).unwrap_or_default() {
-                eprintln!("{m}");
-            }
-            let c = match claim(&store, &project, name.as_deref(), &current_agent(), false) {
-                Ok(c) => c,
-                Err(e) if e.starts_with(BLOCKED_PREFIX) => {
-                    // 跟 tba g 一致：手上有没人接的「待回复」，先处理掉再来领。
-                    println!("BLOCKED");
-                    eprintln!("{}", e.trim_start_matches(BLOCKED_PREFIX));
-                    let _ = std::io::stdout().flush();
-                    std::process::exit(5);
+        Cmd::Task { action, project, tag, title, text, target } => match action.as_str() {
+            "new" | "sub" => {
+                // 新子代理省略 --tag 时按当前 session 从 a1 重新计数（别的会话号段不占用）；
+                // 显式 --tag aN 保留给「继续同一个子代理」，沿用已绑定的 task_id。
+                let (tag, fresh) = match tag.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+                    Some(t) => (t.to_string(), false),
+                    None => (next_agent_tag(&store), true),
+                };
+                let tag = tag.as_str();
+                let body = text.as_deref().unwrap_or("").trim();
+                // --title 可省：从简报首行取一个短标题，lead 只给 tag + 简报即可派活。
+                let title = title.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or_else(|| {
+                        let first = body.lines().next().unwrap_or("").trim()
+                            .trim_start_matches(|c: char| c == '#' || c.is_whitespace()).trim();
+                        let mut s: String = first.chars().take(48).collect();
+                        if first.chars().count() > 48 { s.push('…'); }
+                        if s.is_empty() { tag.to_string() } else { s }
+                    });
+                let project = resolve_project(project.as_deref(), None)?;
+                let r = if fresh {
+                    task_new_fresh(&store, &project, &title, body, tag)?
+                } else {
+                    task_new(&store, &project, &title, body, tag)?
+                };
+                // 原子派活：任务 + brief 落盘后请 bridge 直接 startActivation。
+                // DISPATCH 仍打 stdout 做日志回执；派活失败只告警，不回滚已建任务。
+                match post_dispatch_request(&store.root, tag, &r.task_id, &r.title) {
+                    Ok(_) => eprintln!("bridge 已自动激活 subagent {tag}（task_id {}）", r.task_id),
+                    Err(e) => eprintln!("⚠ bridge 自动派活失败（{e}）：任务已建，DISPATCH 行可作手动补派回执"),
                 }
-                Err(e) => return Err(e),
-            };
-            println!("claim_id: {}", c.claim_id);
-            println!("task_id:   {}", c.task_id);
-            println!("task_name: {}", c.task_name);
-            println!("状态:      {} -> {}", c.stage_from, c.stage_to);
-        }
+                println!("DISPATCH {} {}", tag, r.task_id);
+                let _ = std::io::stdout().flush();
+            }
+            "list" => {
+                let project = resolve_project(project.as_deref(), None)?;
+                let tasks = list_unfinished_tasks(&store, &project)?;
+                if tasks.is_empty() {
+                    println!("(没有未完成任务)");
+                } else {
+                    for t in tasks {
+                        let note = if t.note.trim().is_empty() {
+                            String::new()
+                        } else {
+                            format!("\t{}", t.note.lines().next().unwrap_or(""))
+                        };
+                        println!("{}\t{}{}", t.id, t.title, note);
+                    }
+                }
+            }
+            "complete" => {
+                let target = target.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                    .ok_or("task complete 要给任务 id：tba task complete <task_id>")?;
+                let task_id = parse_task_ref(target);
+                if task_id.is_empty() { return Err("没解析出 task_id".into()); }
+                let r = task_complete(&store, &task_id)?;
+                println!("task_id: {}", r.task_id);
+                println!("状态: 已完成");
+            }
+            other => return Err(format!("未知 task 动作「{other}」；可用 new / list / complete")),
+        },
         Cmd::Take { target, agent } => {
             let agent = agent.unwrap_or_else(current_agent);
             let r = take(&store, &target, &agent)?;
@@ -1768,8 +2185,7 @@ pub fn run() -> Result<(), String> {
                 println!("该任务已被领取，直接复用原 claim（幂等）：");
             }
             let c = &r.claim;
-            println!("claim_id: {}", c.claim_id);
-            println!("task_id:   {}", c.task_id);
+            println!("task_id: {}", c.task_id);
             println!("task_name: {}", c.task_name);
             println!("project:   {}", c.project_id);
             println!("状态:      {} -> {}", c.stage_from, c.stage_to);
@@ -1789,61 +2205,12 @@ pub fn run() -> Result<(), String> {
                     println!("\n---- 任务正文 ----\n{}", t.content);
                 }
             }
-            println!("\n接单完成。做完必须交回用户：tba ask {} --done（后台常驻监听，收到回复自动唤起会话；本轮回复可正常结束）", c.claim_id);
-            println!("自定义问题用: tba ask {} -q \"...\"（选项从 3 起编号，1/2 是系统保留号）  |  放弃用: tba release {}", c.claim_id, c.claim_id);
+            println!("\n接单完成。做完必须交回用户：tba ask {} --done（后台常驻监听，收到回复自动唤起会话；本轮回复可正常结束）", c.task_id);
+            println!("自定义问题用: tba ask {} -q \"...\"（选项从 3 起编号，1/2 是系统保留号）  |  放弃用: tba release {}", c.task_id, c.task_id);
         }
-        Cmd::Start {
-            project,
-            title,
-            note,
-            file,
-            agent,
-        } => {
-            // 正文：--note 优先，否则读 --file
-            let body = match (&note, &file) {
-                (Some(n), _) => n.clone(),
-                (None, Some(f)) => {
-                    std::fs::read_to_string(f).map_err(|e| format!("读文件失败: {e}"))?
-                }
-                (None, None) => String::new(),
-            };
-            // 标题：--title > 正文首行的 `# xxx` > 文件名
-            let title = title
-                .or_else(|| first_heading(&body))
-                .or_else(|| {
-                    file.as_ref().and_then(|f| {
-                        std::path::Path::new(f)
-                            .file_stem()
-                            .map(|s| s.to_string_lossy().to_string())
-                    })
-                })
-                .ok_or("需要 --title，或给一个首行是 `# 标题` 的 --file")?;
-            let agent = agent.unwrap_or_else(current_agent);
-            let project = resolve_project(project.as_deref(), None)?;
-            let r = start(&store, &project, &title, &body, &agent)?;
-            for w in &r.warnings {
-                eprintln!("警告: {w}");
-            }
-            if r.existed {
-                println!("同名任务已开工，复用原 claim（幂等）：");
-            }
-            let c = &r.claim;
-            println!("claim_id: {}", c.claim_id);
-            println!("task_id:   {}", c.task_id);
-            println!("task_name: {}", c.task_name);
-            println!("project:   {}", c.project_id);
-            println!("状态:      {} -> {}", c.stage_from, c.stage_to);
-            println!(
-                "看板列:    {} -> {}",
-                if c.tasklist_from.is_empty() {
-                    "(未知)"
-                } else {
-                    &c.tasklist_from
-                },
-                r.list_now
-            );
-            println!("\n开工完成。做完必须交回用户：tba ask {} --done（后台常驻监听，收到回复自动唤起会话）", c.claim_id);
-            println!("自定义问题用: tba ask {} -q \"...\"（选项从 3 起编号，1/2 是系统保留号）  |  放弃用: tba release {}", c.claim_id, c.claim_id);
+        Cmd::Start { .. } => {
+            eprintln!("tba start 已废弃：改用 `tba task sub --tag aN`。");
+            return Ok(());
         }
         Cmd::Ask {
             claim_id,
@@ -1851,6 +2218,8 @@ pub fn run() -> Result<(), String> {
             done,
             no_wait,
             off,
+            text,
+            silent,
         } => {
             let q = if done {
                 DONE_QUESTION.to_string()
@@ -1870,80 +2239,76 @@ pub fn run() -> Result<(), String> {
                 let _ = std::io::stdout().flush();
                 return Ok(());
             }
-            // 主代理要用户拍板但手上没有现成 claim（比如会话内直接提的要求）：
-            // 不带 claim_id 且非 --off 时，走 lead 单任务——同会话已有活动 lead 就复用，
-            // 没有就新建一条 `lead:` 任务（标题取问题首行）。保证主代理建的任务都在
-            // 同一条 lead 上，回 1/2/3+ 分流不变。
+            // 省略 task_id 时从当前会话解析目标；解析不到就报错，绝不新建 task。
             let claim_id = match claim_id {
                 Some(id) => id,
-                None => {
-                    let title = lead_question_title(&q);
-                    let r = lead_start(&store, &title)?;
-                    for w in &r.warnings {
-                        eprintln!("警告: {w}");
-                    }
-                    if r.existed {
-                        println!(
-                            "复用本次会话的 lead 任务提问：claim_id: {}  链接: {}",
-                            r.claim.claim_id,
-                            crate::ops::task_url(&r.claim.task_id)
-                        );
-                    } else {
-                        println!(
-                            "已新建 lead 任务并提问：task_id: {}  链接: {}",
-                            r.claim.task_id,
-                            crate::ops::task_url(&r.claim.task_id)
-                        );
-                    }
-                    r.claim.claim_id
-                }
+                None => implicit_ask_target(&store)?,
             };
-            let c = ask(&store, &claim_id, &q)?;
+            let claim_id = resolve_task_target(&store, &claim_id)?;
+            // 只有真正提问 -q 才发邮件；--done / --silent 只写备注+改状态+同步「待回复」字段。
+            let send_mail = !done && !silent;
+            let c = ask_with_report(&store, &claim_id, &q, text.as_deref(), send_mail)?;
             let cfg = store.load_config();
+            let state = if c.stage_to == STAGE_DONE { STAGE_DONE } else { STAGE_WAIT };
+            let list = if c.stage_to == STAGE_DONE {
+                &cfg.tasklist_done
+            } else {
+                &cfg.tasklist_wait
+            };
             println!(
                 "已提问。任务「{}」现在是「{}」，看板列「{}」，球在用户那边。",
-                c.task_name, STAGE_WAIT, cfg.tasklist_wait
+                c.task_name, state, list
             );
-            println!("问题已写进任务备注，并尝试发送邮件（失败会写进备注）。");
+            println!(
+                "问题已写进任务备注并同步「待回复」字段；{}",
+                if send_mail { "已尝试发送邮件（失败只警告）。" } else { "本次未发邮件（--done / --silent）。" }
+            );
             if no_wait {
                 println!(
                     "\n（--no-wait）不等回复。想等就自己跑: tba wait {}",
-                    c.claim_id
+                    c.task_id
                 );
             } else {
                 // 监听由 tba serve 的 WatchAggregator 统一托管，ask 不再 spawn 独立进程。
                 println!(
-                    "\n回复监听由 tba serve 的聚合器统一托管（邮件/Teambition 新回复写 wakes/ 并由 bridge 插队唤醒）。\n\
+                    "\n回复监听由 tba serve 的聚合器统一托管（邮件/Teambition 新回复经 HTTP wake 并由 bridge 插队唤醒）。\n\
                      别重跑 ask（会重复发邮件）。"
                 );
             }
         }
-        Cmd::Lead { action, text, file } => {
-            if action == "start" {
-                let topic = text.ok_or("lead start 要给 --text \"<当前任务名，≤20字>\"")?;
-                let topic: String = topic.trim().chars().take(20).collect();
-                if topic.is_empty() {
-                    return Err("lead start 的主题不能为空".into());
-                }
-                let title = format!("lead: {}", topic);
+        Cmd::Lead { action, target, text, file, auto } => {
+            if action == "collect" {
+                let target = target.as_deref().map(str::trim).filter(|s| !s.is_empty());
+                let msg = match target {
+                    Some(t) => crate::collect::lead_collect_one(&store, t, auto)?,
+                    None => match crate::collect::lead_collect_all(&store)? {
+                        Some(_) => "已把本会话所有已 OK 未上报的子任务汇总成一条 lead report。".to_string(),
+                        None => "本会话没有待上报的子任务（子代理写完 --done 报告再 collect）。".to_string(),
+                    },
+                };
+                println!("{msg}");
+            } else if action == "start" {
+                // 标题固定为 lead: <DSH_SESSION_ID>；--text 保留兼容但不再参与标题，
+                // 避免把项目名/agent 名写进 lead task 标题。
+                let title = crate::ops::lead_title();
                 // lead_start 内部按当前会话去重（已有活动 lead 就直接复用），并处理
-                // 别的会话占同名标题的冲突；--text 在复用路径上不生效，仅作主题提示。
+                // 别的会话占同名标题的冲突。
                 let r = lead_start(&store, &title)?;
                 for w in &r.warnings {
                     eprintln!("警告: {w}");
                 }
                 if r.existed {
                     println!(
-                        "已复用本次会话的 lead 任务（不同标题也不会新建）：{}  claim_id: {}  链接: {}",
+                        "已复用本次会话的 lead 任务（不同标题也不会新建）：{}  task_id: {}  链接: {}",
                         r.claim.task_name,
-                        r.claim.claim_id,
+                        r.claim.task_id,
                         crate::ops::task_url(&r.claim.task_id)
                     );
                 } else {
                     println!(
-                        "已建 lead 任务：{}  claim_id: {}  链接: {}",
+                        "已建 lead 任务：{}  task_id: {}  链接: {}",
                         r.claim.task_name,
-                        r.claim.claim_id,
+                        r.claim.task_id,
                         crate::ops::task_url(&r.claim.task_id)
                     );
                 }
@@ -1962,20 +2327,27 @@ pub fn run() -> Result<(), String> {
                 };
                 let c = lead_report(&store, &content)?;
                 let cfg = store.load_config();
+                let state = if c.stage_to == STAGE_DONE { STAGE_DONE } else { STAGE_WAIT };
+                let list = if c.stage_to == STAGE_DONE {
+                    &cfg.tasklist_done
+                } else {
+                    &cfg.tasklist_wait
+                };
                 println!(
-                    "lead 汇报已写入任务「{}」，现在是「{}」，看板列「{}」，邮件已发。",
-                    c.task_name, STAGE_WAIT, cfg.tasklist_wait
+                    "lead 汇报已写入任务「{}」，现在是「{}」，看板列「{}」。",
+                    c.task_name, state, list
                 );
                 println!(
                     "\n回复监听由 tba serve 的聚合器统一托管；别重跑 ask（会重复发邮件）。"
                 );
             } else {
                 return Err(format!(
-                    "未知 lead 动作 {action:?}。可选：start | report（别名 say/ask）"
+                    "未知 lead 动作 {action:?}。可选：start | collect [aN] [--auto] | report（别名 say/ask）"
                 ));
             }
         }
         Cmd::Reply { claim_id } => {
+            let claim_id = resolve_task_target(&store, &claim_id)?;
             let (c, replies) = resume(&store, &claim_id)?;
             println!(
                 "任务「{}」已改回「{}」，看板列「{}」。",
@@ -2009,16 +2381,17 @@ pub fn run() -> Result<(), String> {
             } else {
                 println!("{} 条任务在等你回复（等得最久的在前）:\n", list.len());
                 for c in &list {
-                    let ago = human_age(crate::store::age_secs(&c.ask_at));
+                    let ask_at = store.ask_at(&c.task_id);
+                    let ago = human_age(crate::store::age_secs(&ask_at));
                     // 等待心跳停了 = agent 没在等（丢后台 / 进程没了）。
-                    let broken = match store.wait_age(&c.claim_id) {
+                    let broken = match store.wait_age(&c.task_id) {
                         Some(a) => a > ORPHAN_WAIT_SECS,
-                        None => crate::store::age_secs(&c.ask_at) > ORPHAN_WAIT_SECS * 2,
+                        None => crate::store::age_secs(&ask_at) > ORPHAN_WAIT_SECS * 2,
                     };
                     println!(
                         "• {}  [{}]{}",
                         c.task_name,
-                        c.claim_id,
+                        c.task_id,
                         if broken { "  ⚠ 等待中断（没人在等）" } else { "" }
                     );
                     println!("  等了 {ago}  ·  会话 {}", c.agent);
@@ -2031,7 +2404,7 @@ pub fn run() -> Result<(), String> {
                 println!(
                     "在 Teambition 或邮件里回复后：\n  \
                      那个会话如果还卡在 `tba ask`，会自动收到回复继续；\n  \
-                     已经断了就手动 `tba reply <claim_id>` 看一眼。"
+                     已经断了就手动 `tba reply <task_id>` 看一眼。"
                 );
             }
         }
@@ -2050,7 +2423,8 @@ pub fn run() -> Result<(), String> {
                 );
                 return Ok(());
             }
-            let claim_id = claim_id.ok_or("要给 claim id：`tba wait <claim_id>`")?;
+            let claim_id = claim_id.ok_or("要给任务 id：`tba wait <task_id>`")?;
+            let claim_id = resolve_task_target(&store, &claim_id)?;
             if listen {
                 // detached 监听本体：只有用户回 1 / 别处收尾才退出。
                 run_wait_block(&store, &claim_id, timeout, interval, true, true)?;
@@ -2062,6 +2436,11 @@ pub fn run() -> Result<(), String> {
             }
         }
         Cmd::Events { claim, limit, full } => {
+            // 对外传 task_id；事件里存的是内部 claim_id，这里反解。
+            // 台账里已经没有的旧 claim 原样传下去，仍能翻出历史事件。
+            let claim = claim.map(|s| {
+                if s.trim().is_empty() { s } else { resolve_task_target(&store, &s).unwrap_or(s) }
+            });
             let rows = crate::events::recent(
                 &store.root,
                 limit.unwrap_or(20),
@@ -2071,7 +2450,7 @@ pub fn run() -> Result<(), String> {
                 println!("还没有记录到执行中收到的回复。");
             } else if full {
                 for e in &rows {
-                    println!("[{}] {} 来源={}\n  {}", &e.ts, &e.claim_id, &e.source, &e.text);
+                    println!("[{}] {} 来源={}\n  {}", &e.ts, display_task_id(&store, &e.task_id), &e.source, &e.text);
                 }
                 println!("\n共 {} 条。`tba events` 只列出，不改任务状态。", rows.len());
             } else {
@@ -2082,7 +2461,7 @@ pub fn run() -> Result<(), String> {
                     println!(
                         "[{}] {} {} [{}] {}字{} \"{}\"",
                         hhmm,
-                        e.claim_id,
+                        display_task_id(&store, &e.task_id),
                         e.source,
                         tag,
                         if e.len == 0 { e.text.chars().count() } else { e.len },
@@ -2093,9 +2472,8 @@ pub fn run() -> Result<(), String> {
                 println!("\n共 {} 条。默认只出分流卡；`tba events --full 看原文`。不改任务状态。", rows.len());
             }
         }
-        Cmd::Beat { claim_id } => {
-            let c = beat(&store, &claim_id)?;
-            println!("已续命: {} ({})", c.claim_id, c.state);
+        Cmd::Beat { .. } => {
+            println!("心跳已取消，无需 beat");
         }
         Cmd::Note {
             claim_id,
@@ -2112,6 +2490,7 @@ pub fn run() -> Result<(), String> {
                     return Err("要给内容：--text \"...\" 或 --file 路径".to_string())
                 }
             };
+            let claim_id = resolve_task_target(&store, &claim_id)?;
             println!("{}", append_note(&store, &claim_id, &body)?);
         }
         Cmd::Mail { action, arg } => {
@@ -2165,8 +2544,9 @@ pub fn run() -> Result<(), String> {
                 }
                 "resend" => {
                     let cid = arg.ok_or(
-                        "要给 claim_id：`tba mail resend <claim_id>`（用 tba inbox 查）",
+                        "要给任务 id：`tba mail resend <task_id>`（用 tba inbox 查）",
                     )?;
+                    let cid = resolve_task_target(&store, &cid)?;
                     let to = resend_mail(&store, &cid)?;
                     println!("已重发通知邮件到 {to}（正文带完整任务备注）");
                 }
@@ -2198,6 +2578,7 @@ pub fn run() -> Result<(), String> {
             println!("{}", serde_json::to_string_pretty(&res).unwrap_or_default());
         }
         Cmd::Release { claim_id, reason } => {
+            let claim_id = resolve_task_target(&store, &claim_id)?;
             let c = release(&store, &claim_id, reason.as_deref().unwrap_or(""))?;
             // 列移不动：Teambition 的 MCP 没有移列工具（move_to_list 映射为空），
             // 所以只能说状态改回了，列得用户自己拖。以前这里写「+ 列1」，是骗人的。
@@ -2218,71 +2599,16 @@ pub fn run() -> Result<(), String> {
             }
         }
         Cmd::Done { claim_id } => {
+            let claim_id = resolve_task_target(&store, &claim_id)?;
             // lead 任务回 1 收尾要连带同会话子任务（跟邮件回 1 的 dispatch_reply 一致）。
-            // 之前 CLI done 只收自己，主代理手动补收了 10 条——这里补上联动。
             finalize_lead_on_cli_done(&store, &claim_id);
             let c = finish(&store, &claim_id, STAGE_DONE)?;
-            println!("任务「{}」已转为「已解决」。claim_id: {}", c.task_name, c.claim_id);
+            println!("任务「{}」已转为「已解决」。task_id: {}", c.task_name, c.task_id);
         }
         Cmd::Close { claim_id } => {
+            let claim_id = resolve_task_target(&store, &claim_id)?;
             let c = finish(&store, &claim_id, STAGE_CLOSED)?;
-            println!("任务「{}」已转为「{STAGE_CLOSED}」。claim_id: {}", c.task_name, c.claim_id);
-        }
-        Cmd::Status => {
-            // 先回收死会话，让台账反映真实情况。
-            for m in sweep(&store, false).unwrap_or_default() {
-                println!("{m}");
-            }
-            let claims = store.load_claims();
-            if claims.is_empty() {
-                println!("没有领取记录。");
-                return Ok(());
-            }
-            let active: Vec<_> = claims.iter().filter(|c| c.is_active()).collect();
-            let history: Vec<_> = claims.iter().filter(|c| !c.is_active()).collect();
-            let label = |s: &str| -> String {
-                match s {
-                    "running" | "claimed" => "执行中".to_string(),
-                    "waiting" => "等你回复".to_string(),
-                    "done" => "已解决".to_string(),
-                    "closed" => STAGE_CLOSED.to_string(),
-                    "reverted" => "已回收".to_string(),
-                    "released" => "已退回".to_string(),
-                    "failed" => "失败".to_string(),
-                    other => other.to_string(),
-                }
-            };
-            if active.is_empty() {
-                println!("当前没有进行中的任务。");
-            } else {
-                println!("== 进行中 ==");
-                for c in &active {
-                    let age = crate::store::age_secs(c.heartbeat());
-                    println!(
-                        "{}\t{}\t{}\t{}\t心跳 {} 秒前",
-                        c.claim_id,
-                        label(&c.state),
-                        c.task_name,
-                        c.project_id,
-                        age
-                    );
-                    if c.state == "waiting" && !c.question.is_empty() {
-                        println!("    等回复: {}", c.question);
-                    }
-                }
-            }
-            if !history.is_empty() {
-                println!("\n== 历史 ==");
-                for c in history.iter().rev().take(20) {
-                    println!(
-                        "{}\t{}\t{}\t{}",
-                        c.claim_id,
-                        label(&c.state),
-                        c.task_name,
-                        c.created_at
-                    );
-                }
-            }
+            println!("任务「{}」已转为「{STAGE_CLOSED}」。task_id: {}", c.task_name, c.task_id);
         }
         Cmd::Prompt {
             project,
@@ -2511,6 +2837,10 @@ pub fn run() -> Result<(), String> {
             }
         }
         Cmd::Serve => {
+            let enabled = mcp_serve_enabled(std::env::var("TBA_ENABLE_MCP").ok().as_deref());
+            if !enabled {
+                return Err(MCP_DISABLED_MESSAGE.to_string());
+            }
             crate::mcp_server::serve(&store)?;
         }
         Cmd::Mcp { install } => {
@@ -2528,6 +2858,9 @@ pub fn run() -> Result<(), String> {
         Cmd::Onboard => {
             onboard(&store)?;
         }
+        Cmd::Clear => {
+            clear(&store)?;
+        }
         Cmd::Ui => {
             crate::ui::run(&store)?;
         }
@@ -2542,8 +2875,100 @@ pub fn run() -> Result<(), String> {
                 crate::shot::capture(&out, title.as_deref(), hwnd, &level)?
             );
         }
+        Cmd::Get => {}
         Cmd::Doctor => {
             println!("{}", doctor(&store));
+        }
+        Cmd::AgentMap => {
+            agent_map(&store)?;
+        }
+        Cmd::Mortis => {
+            let sid = std::env::var("DSH_SESSION_ID").unwrap_or_default();
+            let sid = sid.trim();
+            if sid.is_empty() {
+                return Err("DSH_SESSION_ID 未设置：tba mortis 必须在 DSH 会话里跑。".to_string());
+            }
+            let repo_str = resolve_mortis_repo(&store)?;
+            let repo = std::path::PathBuf::from(&repo_str);
+            let node = resolve_mortis_node(&store)?;
+            let tba_exe = std::env::current_exe()
+                .map_err(|e| format!("取当前 exe 路径失败: {e}"))?;
+            let tmp = repo.join(".tmp");
+            std::fs::create_dir_all(&tmp)
+                .map_err(|e| format!("建日志目录 {} 失败: {e}", tmp.display()))?;
+
+            // 1) bridge：挂在 tba mortis 进程树里（非脱离）。MORTIS_RECONNECT_MS=10000
+            //    让 bridge 连不上时每 10 秒重连一次（脚本读取该变量）。
+            let mut child: Option<std::process::Child> = None;
+            if let Some(pid) = find_dsh_bridge_pid(sid) {
+                println!("skip mortis-bridge (already running pid={pid}, DSH job)");
+            } else {
+                let out = std::fs::File::create(tmp.join("mortis-bridge.out.log"))
+                    .map_err(|e| format!("建 bridge stdout 日志失败: {e}"))?;
+                let err = std::fs::File::create(tmp.join("mortis-bridge.err.log"))
+                    .map_err(|e| format!("建 bridge stderr 日志失败: {e}"))?;
+                let mut c = std::process::Command::new(&node);
+                c.arg(repo.join("scripts/mortis-session-bridge.mjs"))
+                    .arg("--session-id")
+                    .arg(sid)
+                    .current_dir(&repo)
+                    .env("DSH_SESSION_ID", sid)
+                    .env("MORTIS_RECONNECT_MS", "10000")
+                    .stdout(out)
+                    .stderr(err);
+                crate::proc::hide(&mut c);
+                let spawned = c
+                    .spawn()
+                    .map_err(|e| format!("启动 DSH 托管 bridge 失败（node={node}）: {e}"))?;
+                println!("started dsh-managed mortis-bridge pid={}", spawned.id());
+                child = Some(spawned);
+            }
+
+            // 2) tba sub：也挂在 tba mortis 进程树里（非脱离），幂等。
+            let mut sub_child: Option<std::process::Child> = None;
+            if let Some(pid) = find_tba_sub_pid() {
+                println!("skip tba-sub (already running pid={pid})");
+            } else {
+                let out = std::fs::File::create(tmp.join("tba-sub.out.log"))
+                    .map_err(|e| format!("建 tba sub stdout 日志失败: {e}"))?;
+                let err = std::fs::File::create(tmp.join("tba-sub.err.log"))
+                    .map_err(|e| format!("建 tba sub stderr 日志失败: {e}"))?;
+                let mut c = std::process::Command::new(&tba_exe);
+                c.arg("sub")
+                    .current_dir(&repo)
+                    .env("DSH_SESSION_ID", sid)
+                    .stdout(out)
+                    .stderr(err);
+                crate::proc::hide(&mut c);
+                let spawned = c
+                    .spawn()
+                    .map_err(|e| format!("启动 tba sub 失败（exe={}）: {e}", tba_exe.display()))?;
+                println!("started dsh-managed tba-sub pid={}", spawned.id());
+                sub_child = Some(spawned);
+            }
+
+            println!("done. session={sid}");
+
+            // 3) 保活：同时管 bridge / sub 两个子进程，任一掉线就报错退出后台 job。
+            //    新起的用 Child::try_wait，已有的用 PID 轮询，统一 5 秒一轮。
+            let mut bridge_child = child;
+            loop {
+                let bridge_alive = match &mut bridge_child {
+                    Some(c) => c.try_wait().map_err(|e| format!("查 bridge 状态失败: {e}"))?.is_none(),
+                    None => find_dsh_bridge_pid(sid).is_some(),
+                };
+                let sub_alive = match &mut sub_child {
+                    Some(c) => c.try_wait().map_err(|e| format!("查 tba sub 状态失败: {e}"))?.is_none(),
+                    None => find_tba_sub_pid().is_some(),
+                };
+                if !bridge_alive {
+                    return Err(format!("bridge（sid={sid}）已退出，tba mortis 保活结束。"));
+                }
+                if !sub_alive {
+                    return Err("tba sub 已退出，tba mortis 保活结束。".to_string());
+                }
+                std::thread::sleep(std::time::Duration::from_secs(5));
+            }
         }
 
         // where / paths：报本机已配好的工具路径 + 来源。
@@ -2649,8 +3074,295 @@ pub fn run() -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{mcp_command, mcp_snippet};
+    use super::{agent_map_advice, current_session_needs_auto_clear, ensure_lead_task_for_sub_startup, lead_session_needs_new_session, mcp_command, mcp_snippet, resolve_advice_n, resolve_mortis_node, resolve_mortis_repo, AUTO_CLEAR_UNCACHED_INPUT_THRESHOLD};
+    use crate::config::{STAGE_DOING, STAGE_TODO};
+    use crate::ops::{bind_lead_task_id, is_new_sub_session, tests::{lead_test_in_dir, lead_test_restore, test_mcp_stub, tmp_store}};
     use crate::store::Store;
+
+    #[test]
+    fn dsh_host_liveness_detects_exited_process() {
+        assert!(super::process_is_alive(std::process::id()));
+        #[cfg(windows)]
+        let mut child = std::process::Command::new("cmd")
+            .args(["/C", "exit", "0"])
+            .spawn()
+            .unwrap();
+        #[cfg(not(windows))]
+        let mut child = std::process::Command::new("true").spawn().unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        assert!(!super::process_is_alive(pid), "已退出进程不应被当成活 host");
+    }
+
+    #[test]
+    fn ask_targets_resolve_a_n_without_claim() {
+        let store = tmp_store("ask-a6-target");
+        assert!(store.load_claims().is_empty());
+        store.set_tag_binding("a6", "task-a6", "", "p-1").unwrap();
+        assert_eq!(super::resolve_task_target(&store, "a6").unwrap(), "task-a6");
+    }
+
+    fn write_ask_projection(dir: &std::path::Path, sid: &str, identity: serde_json::Value) {
+        std::fs::create_dir_all(dir).unwrap();
+        let v = serde_json::json!({
+            "record": { "rows": { "subagent": { "val": { "identity": identity } } } }
+        });
+        std::fs::write(dir.join(format!("{sid}.json")), v.to_string()).unwrap();
+    }
+
+    #[test]
+    fn ask_without_target_resolves_subagent_task_from_projection() {
+        let store = tmp_store("ask-implicit-subagent");
+        store.set_tag_binding("a26", "task-a26", "session-lead", "p-1").unwrap();
+        let dir = store.root.join("projcache");
+        write_ask_projection(&dir, "sub-sid-1", serde_json::json!({ "label": "a26: 两件事" }));
+        assert_eq!(
+            super::subagent_task_for_session(&store, &dir, "sub-sid-1"),
+            Some(Ok("task-a26".to_string()))
+        );
+        assert!(store.load_claims().is_empty(), "解析目标不该新建 task");
+    }
+
+    #[test]
+    fn ask_without_target_lead_reads_binding_and_never_creates_task() {
+        let store = tmp_store("ask-implicit-lead");
+        let dir = store.root.join("projcache");
+        write_ask_projection(&dir, "session-lead-1", serde_json::json!({}));
+        assert_eq!(
+            super::subagent_task_for_session(&store, &dir, "session-lead-1"),
+            None,
+            "lead 投影没有子代理身份"
+        );
+        let binding = store.root.join("lead-sessions").join("session-lead-1.tasks.json");
+        std::fs::create_dir_all(binding.parent().unwrap()).unwrap();
+        std::fs::write(&binding, r#"{"p-1":"lead-task"}"#).unwrap();
+        assert_eq!(
+            crate::ops::lead_task_id_for_session(&store, "p-1", "session-lead-1").as_deref(),
+            Some("lead-task")
+        );
+        assert!(store.load_claims().is_empty(), "解析目标不该新建 task");
+    }
+
+    #[test]
+    fn ask_without_target_subagent_without_binding_is_error() {
+        let store = tmp_store("ask-implicit-unbound");
+        let dir = store.root.join("projcache");
+        write_ask_projection(&dir, "sub-sid-2", serde_json::json!({ "label": "a99: 未绑定" }));
+        let got = super::subagent_task_for_session(&store, &dir, "sub-sid-2").expect("应识别为子代理");
+        let err = got.expect_err("没绑定就该报错，不新建 task");
+        assert!(err.contains("a99") && err.contains("task_id"), "{err}");
+        assert!(store.load_claims().is_empty(), "报错路径也不该新建 task");
+    }
+
+    #[test]
+    fn subagent_brief_is_self_contained() {
+        use crate::store::Claim;
+        let store = tmp_store("brief-self-contained");
+        let claim = Claim {
+            claim_id: "clm-test-1".into(), task_id: "t-1".into(), task_name: "测试任务".into(),
+            project_id: "p-1".into(), stage_from: STAGE_TODO.into(), stage_to: STAGE_DOING.into(),
+            agent: "s-test".into(), cwd: ".".into(),
+            created_at: String::new(), updated_at: String::new(), note: String::new(),
+            last_note: String::new(), heartbeat_at: String::new(), tasklist_from: "2".into(),
+            question: String::new(),
+        };
+        // 简报由 bridge 从本地 briefs/<task_id>.md 读出注入；内容仍须自包含且只露 task_id。
+        let brief = super::subagent_brief(&store, &claim, "测试任务", &[]);
+        assert!(brief.contains("测试任务"), "简报含任务标题");
+        assert!(brief.contains("t-1"), "简报含 task_id");
+        assert!(brief.contains("aN"), "简报含 aN 派活口径");
+        assert!(brief.contains("bridge 自动激活 subagent"), "简报含原子派活口径");
+        assert!(brief.contains("Final answer: ≤119 chars, conclusion only; no send_message. End turn"), "简报含最终答复英文规则");
+        assert!(!brief.contains("<path>") && !brief.contains("详情写文件"), "简报不该再要求详情文件");
+        assert!(brief.contains("tba sub"), "简报含常驻监听命令");
+        assert!(!brief.contains("clm-test-1"), "简报不该出现内部 claim_id");
+        assert!(brief.len() > 100, "简报是自包含全文: {} chars", brief.len());
+    }
+
+    #[test]
+    fn local_brief_file_roundtrip_and_cleanup() {
+        let task_id = "t-brief-roundtrip";
+        let path = crate::ops::brief_path(task_id);
+        let _ = std::fs::remove_file(&path);
+        // 空简报不写文件。
+        assert!(crate::ops::write_local_brief(task_id, "  ").is_err());
+        assert!(!path.exists());
+        // 写完能读回，覆盖写不会残留旧内容；清理后文件消失。
+        crate::ops::write_local_brief(task_id, "第一版简报").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "第一版简报");
+        crate::ops::write_local_brief(task_id, "第二版简报").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "第二版简报");
+        crate::ops::remove_local_brief(task_id);
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn new_sub_session_detection_uses_session_history() {
+        let store = tmp_store("sub-session-detect");
+        let key = "w1-s-new";
+        assert!(is_new_sub_session(&store, key), "没标记就是首次");
+        // 旧痕迹（session/claim/wait）不再影响判定：只看标记。
+        let waits = store.waits_dir();
+        std::fs::create_dir_all(&waits).unwrap();
+        std::fs::write(waits.join("old.session"), "old-session-id").unwrap();
+        assert!(is_new_sub_session(&store, key), "session 痕迹不该影响首次判定");
+        crate::ops::mark_sub_session_initialized(&store, key);
+        assert!(!is_new_sub_session(&store, key), "写标记后不该再清三列");
+        // 不同 key（工作区）互不干扰。
+        assert!(is_new_sub_session(&store, "w2-s-new"), "别的工作区独立判定");
+    }
+
+    // env 和 bridge 都没有 sid 时，sub 启动必须报错而不是建 lead: unknown。
+    #[test]
+    fn sub_startup_refuses_without_session_id() {
+        let _lock = crate::ops::tests::LEAD_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let store = tmp_store("sub-no-session-id");
+        let prev_sid = std::env::var("DSH_SESSION_ID").ok();
+        let prev_url = std::env::var("DSH_WEB_URL").ok();
+        let prev_tok = std::env::var("TBA_BRIDGE_TOKEN").ok();
+        std::env::remove_var("DSH_SESSION_ID");
+        std::env::remove_var("DSH_WEB_URL");
+        std::env::remove_var("TBA_BRIDGE_TOKEN");
+        let err = ensure_lead_task_for_sub_startup(&store, "p-test").unwrap_err();
+        assert!(err.contains("DSH_SESSION_ID"), "{err}");
+        assert!(
+            store.load_claims().iter().all(|c| !c.task_name.contains("unknown")),
+            "不该留下 lead: unknown 任务"
+        );
+        match prev_sid {
+            Some(v) => std::env::set_var("DSH_SESSION_ID", v),
+            None => std::env::remove_var("DSH_SESSION_ID"),
+        }
+        match prev_url {
+            Some(v) => std::env::set_var("DSH_WEB_URL", v),
+            None => std::env::remove_var("DSH_WEB_URL"),
+        }
+        match prev_tok {
+            Some(v) => std::env::set_var("TBA_BRIDGE_TOKEN", v),
+            None => std::env::remove_var("TBA_BRIDGE_TOKEN"),
+        }
+    }
+
+    // serve job 没把 DSH_SESSION_ID 带进来时，sub 启动按 cwd 问 bridge 拿 sid 建 lead。
+    #[test]
+    fn sub_startup_uses_bridge_session_when_env_missing() {
+        use std::io::{Read as _, Write as _};
+        let _lock = crate::ops::tests::LEAD_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            for stream in listener.incoming().take(1) {
+                let mut stream = stream.unwrap();
+                let mut buf = [0u8; 4096];
+                let n = stream.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                assert!(req.starts_with("GET /tba-bridge/session "), "{req}");
+                assert!(req.contains("x-tba-workdir:"), "{req}");
+                assert!(req.contains("x-tba-bridge-token: test-bridge-token"), "{req}");
+                let body = r#"{"ok":true,"sessionId":"session-from-bridge"}"#;
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = stream.write_all(head.as_bytes());
+                let _ = stream.write_all(body.as_bytes());
+            }
+        });
+
+        let store = tmp_store("sub-bridge-session");
+        let _stub = test_mcp_stub(&store);
+        let env = lead_test_in_dir(&store, "s-bridge");
+        let prev_sid = std::env::var("DSH_SESSION_ID").ok();
+        let prev_url = std::env::var("DSH_WEB_URL").ok();
+        let prev_tok = std::env::var("TBA_BRIDGE_TOKEN").ok();
+        std::env::remove_var("DSH_SESSION_ID");
+        std::env::set_var("DSH_WEB_URL", format!("http://127.0.0.1:{port}"));
+        std::env::set_var("TBA_BRIDGE_TOKEN", "test-bridge-token");
+
+        let (lead_id, created) = ensure_lead_task_for_sub_startup(&store, "p-test").unwrap();
+        assert!(created, "bridge 提供 sid 时应新建 lead");
+        let lead = store.load_claims().into_iter()
+            .find(|c| c.task_id == lead_id)
+            .expect("lead claim 应落盘");
+        assert_eq!(lead.task_name, "lead: session-from-bridge");
+        assert_eq!(std::env::var("DSH_SESSION_ID").unwrap(), "session-from-bridge");
+        server.join().unwrap();
+
+        match prev_sid {
+            Some(v) => std::env::set_var("DSH_SESSION_ID", v),
+            None => std::env::remove_var("DSH_SESSION_ID"),
+        }
+        match prev_url {
+            Some(v) => std::env::set_var("DSH_WEB_URL", v),
+            None => std::env::remove_var("DSH_WEB_URL"),
+        }
+        match prev_tok {
+            Some(v) => std::env::set_var("TBA_BRIDGE_TOKEN", v),
+            None => std::env::remove_var("TBA_BRIDGE_TOKEN"),
+        }
+        lead_test_restore(env);
+    }
+
+    // sub 启动路径建/复用 lead：标题固定 lead: <DSH_SESSION_ID>，不走 lead start；命中当前会话就复用。
+    #[test]
+    fn sub_startup_and_tagged_dispatch_reuse_same_lead() {
+        use crate::ops::tests::peer_claim;
+        let _lock = crate::ops::tests::LEAD_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let store = tmp_store("sub-bind-lead");
+        let _stub = test_mcp_stub(&store);
+        let now = chrono::Local::now().to_rfc3339();
+        let env = lead_test_in_dir(&store, "s-ensure");
+        let prev_sid = std::env::var("DSH_SESSION_ID").ok();
+        std::env::set_var("DSH_SESSION_ID", "session-a4-bind");
+        let workspace = std::env::current_dir().unwrap().to_string_lossy().to_string();
+
+        let (lead_id, created) = ensure_lead_task_for_sub_startup(&store, "p-test").unwrap();
+        assert!(created, "首次该新建 lead");
+        let lead = store.active_claims().into_iter()
+            .find(|c| c.task_name.starts_with("lead:") && c.agent == "s-ensure")
+            .expect("裸 sub 启动该自动建 lead");
+        assert_eq!(lead.task_name, "lead: session-a4-bind", "标题必须是 lead: <DSH_SESSION_ID>");
+        assert!(lead.active());
+        assert_eq!(lead.stage_to, STAGE_DOING);
+
+        // tagged dispatch 路径：同一会话再 bind，不该重复建 lead。
+        // sub 启动 helper 调的 bind_lead_task_id_checked 只在远端确认绑定失效/已关闭时才重建。
+        let mut claim = peer_claim("clm-dispatch", "子任务", STAGE_DOING, "s-ensure", &now);
+        claim.project_id = "p-test".into();
+        claim.cwd = workspace;
+        store.append_claim(&claim).unwrap();
+        let (again, created_again) = bind_lead_task_id(&store, "p-test").unwrap();
+        assert_eq!(again, lead_id);
+        assert!(!created_again, "同会话已有 lead 时不该重复新建");
+        let active_leads = store.active_claims().into_iter()
+            .filter(|c| c.task_name.starts_with("lead:") && c.agent == "s-ensure")
+            .collect::<Vec<_>>();
+        assert_eq!(active_leads.len(), 1, "tagged dispatch 也该只有一条 lead");
+        assert_eq!(active_leads[0].claim_id, lead.claim_id);
+
+        match prev_sid {
+            Some(v) => std::env::set_var("DSH_SESSION_ID", v),
+            None => std::env::remove_var("DSH_SESSION_ID"),
+        }
+        lead_test_restore(env);
+    }
+
+    #[test]
+    fn sub_startup_closes_three_columns_only_for_new_session() {
+        let store = tmp_store("sub-startup-close");
+        let _stub = test_mcp_stub(&store);
+        let cfg = store.load_config();
+        let list_names = [
+            cfg.tasklist_claim.as_str(),
+            cfg.tasklist_wait.as_str(),
+            cfg.tasklist_done.as_str(),
+        ];
+        assert!(!list_names.contains(&STAGE_TODO));
+
+        // helper 本身按列名收尾三列；调用处只在 is_new_sub_session 为真时触发一次。
+        let msgs = crate::ops::close_tasks_in_lists(&store, "p-test", &list_names);
+        assert!(msgs.iter().all(|m| m.contains("失败") || m.contains("批量收尾")), "{msgs:?}");
+    }
 
     /// 同一路径重复加锁必须失败；第一个放掉后第二个能成功。
     /// 防止同会话挂两个 `tba sub` 后台的单例锁就靠这个语义。
@@ -2698,6 +3410,258 @@ mod tests {
         assert!(t.elapsed() < std::time::Duration::from_secs(1), "秒退不能等 10 秒");
         drop(first);
         let _ = std::fs::remove_dir_all(&store.root);
+    }
+
+    /// 第二个 sub 先读到空 PID、抢锁失败；首个 sub 在重试等待期间写完 PID 并释放锁。
+    /// 有界重试应重读 PID 并接管，而不是立即把成功启动的监听误判成无法接管。
+    #[test]
+    fn sub_lock_retry_takes_over_when_pid_written_after_first_attempt() {
+        use std::cell::RefCell;
+        use std::rc::Rc;
+        use std::time::Duration;
+
+        let root = std::env::temp_dir().join(format!(
+            "tba-sub-lock-race-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store { root: root.clone() };
+        let lock_path = root.join("race.lock");
+        let pid_path = root.join("race.pid");
+        let _ = std::fs::remove_file(&pid_path);
+        let first = store.try_lock_path(&lock_path, "首个 sub").unwrap();
+
+        #[derive(Default)]
+        struct Race {
+            first: Option<crate::store::MemoryLock>,
+            pid_path: std::path::PathBuf,
+            kill_calls: usize,
+            sleeps: Vec<Duration>,
+            released: bool,
+        }
+        let state = Rc::new(RefCell::new(Race {
+            first: Some(first),
+            pid_path: pid_path.clone(),
+            ..Race::default()
+        }));
+        let kill_state = state.clone();
+        let kill_old = move |pid: &std::path::Path| {
+            let mut s = kill_state.borrow_mut();
+            s.kill_calls += 1;
+            s.released && std::fs::read_to_string(pid).is_ok()
+        };
+        let sleep_state = state.clone();
+        let sleep = move |d: Duration| {
+            let mut s = sleep_state.borrow_mut();
+            s.sleeps.push(d);
+            if !s.released {
+                std::fs::write(&s.pid_path, "4242").unwrap();
+                s.first.take();
+                s.released = true;
+            }
+        };
+
+        let guard = super::acquire_sub_lock(&store, &lock_path, &pid_path, "race", kill_old, sleep)
+            .expect("重试后应接管锁");
+        {
+            let s = state.borrow();
+            assert_eq!(s.kill_calls, 2, "首个 PID 为空，重试后应重读并接管");
+            assert_eq!(s.sleeps, vec![Duration::from_millis(200), Duration::from_millis(300)]);
+        }
+        assert_eq!(std::fs::read_to_string(&pid_path).unwrap(), "4242");
+        drop(guard);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 锁始终被占时只做有界重试，然后返回最后一次抢锁错误，不无限等待。
+    #[test]
+    fn sub_lock_retry_stops_after_bounded_attempts() {
+        use std::time::Duration;
+
+        let root = std::env::temp_dir().join(format!(
+            "tba-sub-lock-retry-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store { root: root.clone() };
+        let lock_path = root.join("always-held.lock");
+        let pid_path = root.join("always-held.pid");
+        let first = store.try_lock_path(&lock_path, "首个 sub").unwrap();
+        let mut kill_calls = 0usize;
+        let mut sleeps = Vec::new();
+
+        let err = match super::acquire_sub_lock(
+            &store,
+            &lock_path,
+            &pid_path,
+            "held",
+            |_| { kill_calls += 1; false },
+            |d| sleeps.push(d),
+        ) {
+            Ok(_) => panic!("锁始终被占却抢到了"),
+            Err(e) => e,
+        };
+
+        assert!(err.contains("另一个"), "应返回原始抢锁错误: {err}");
+        assert_eq!(kill_calls, super::SUB_LOCK_RETRIES as usize + 1);
+        assert_eq!(sleeps, vec![Duration::from_millis(200); super::SUB_LOCK_RETRIES as usize]);
+        assert!(!pid_path.exists(), "抢锁失败不应提前写 PID");
+        drop(first);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// agent-map 建议只按成本档位分档，绝不返回数字。
+    /// resolve_advice_n：默认/各短 key/无效 fallback。
+    #[test]
+    fn resolve_advice_n_default_keys_and_fallback() {
+        let root = std::env::temp_dir().join(format!("tba-advice-n-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let store = crate::store::Store { root: root.clone() };
+        let mut cfg = store.load_config();
+        assert_eq!(resolve_advice_n(&cfg), 40, "空配置默认 hy4flash");
+        for (k, n) in [("hy4flash",40u64),("dsflash",20),("gpt-sol",50),("gpt-astra",100),("gpt-luna",100),("claude-sonnet",50),("claude-opus",50),("claude-haiku",100)] {
+            cfg.advice_model = k.to_string();
+            assert_eq!(resolve_advice_n(&cfg), n, "key {k} 的 N 错");
+        }
+        cfg.advice_model = "bogus-model".to_string();
+        assert_eq!(resolve_advice_n(&cfg), 40, "无效 key fallback hy4flash");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 同一组 buckets 在不同 N 下分档不同。
+    #[test]
+    fn advice_differs_by_model_n() {
+        let root = std::env::temp_dir().join(format!("tba-advice-model-diff-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let child = "child-model";
+        std::fs::write(root.join(format!("{child}.json")), serde_json::json!({"record": {"rows": {"tokenUsage": {"val": {"last": {"buckets": {"cacheReadTokens": 400_000u64, "uncachedInputTokens": 1_000u64}}}}}}}).to_string()).unwrap();
+        assert_eq!(agent_map_advice(&root, child, 40), "cautious", "eq40=17M → cautious");
+        assert_eq!(agent_map_advice(&root, child, 20), "resume", "eq20=9M → resume");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 主会话高成本提醒：hy4flash eq>=20k true；低 false；读不到 false。
+    #[test]
+    fn lead_session_new_session_reminder_thresholds() {
+        let high = serde_json::json!({"cacheReadTokens": 600_000u64, "uncachedInputTokens": 1_000u64});
+        assert!(lead_session_needs_new_session(Some(&high), 40), "eq>20k 该提醒");
+        let low = serde_json::json!({"cacheReadTokens": 100_000u64, "uncachedInputTokens": 1_000u64});
+        assert!(!lead_session_needs_new_session(Some(&low), 40), "eq<20k 不提醒");
+        assert!(!lead_session_needs_new_session(None, 40), "读不到不提醒");
+        assert!(!lead_session_needs_new_session(Some(&serde_json::json!({})), 40), "缺字段不提醒");
+    }
+
+    /// 自动 clear 只按最近一次 uncachedInputTokens > 30k 判定。
+    #[test]
+    fn auto_clear_threshold_checks_uncached_input_only() {
+        let at = serde_json::json!({"uncachedInputTokens": AUTO_CLEAR_UNCACHED_INPUT_THRESHOLD});
+        assert!(!current_session_needs_auto_clear(Some(&at)), "等于阈值不清");
+        let over = serde_json::json!({"uncachedInputTokens": AUTO_CLEAR_UNCACHED_INPUT_THRESHOLD + 1});
+        assert!(current_session_needs_auto_clear(Some(&over)), "超过阈值要清");
+        let cached = serde_json::json!({"cacheReadTokens": 1_000_000u64, "uncachedInputTokens": 1_000u64});
+        assert!(!current_session_needs_auto_clear(Some(&cached)), "只读缓存不算");
+        assert!(!current_session_needs_auto_clear(None), "读不到不清");
+        assert!(!current_session_needs_auto_clear(Some(&serde_json::json!({}))), "缺字段不清");
+    }
+
+    /// agent-map 建议基于 hy4flash 等效成本档位；输出无数字。
+    #[test]
+    fn agent_map_advice_thresholds_and_no_numbers() {
+        let root = std::env::temp_dir().join(format!("tba-agentmap-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let child = "child-x";
+        let p = root.join(format!("{child}.json"));
+        let cases: [(u64, u64, &str); 5] = [
+            (100_000, 1_000, "resume"),      // eq≈5.3k
+            (250_000, 1_000, "cautious"),      // eq≈11.8k
+            (550_000, 1_000, "rebuild"),       // eq≈24.7k
+            (50_000, 25_000, "rebuild"),       // eq≈27k -> rebuild
+            (0, 0, "unknown (no usage data)"),// 无数据
+        ];
+        for (read, uncached, want) in cases {
+            std::fs::write(
+                &p,
+                serde_json::json!({"record": {"rows": {"tokenUsage": {"val": {"last": {"buckets": {"cacheReadTokens": read, "uncachedInputTokens": uncached}}}}}}}).to_string(),
+            )
+            .unwrap();
+            let got = agent_map_advice(&root, child, 40);
+            assert_eq!(got, want, "read={read} uncached={uncached} 分档错: {got}");
+            assert!(!got.chars().any(|c| c.is_ascii_digit()), "建议不能含数字: {got}");
+        }
+        // 缺字段 / 坏 JSON -> unknown，不崩。
+        std::fs::write(&p, "{}").unwrap();
+        assert_eq!(agent_map_advice(&root, child, 40), "unknown (no usage data)");
+        std::fs::remove_file(&p).unwrap();
+        assert_eq!(agent_map_advice(&root, child, 40), "unknown (no usage data)");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// config.toml 里的 mortis_repo 能被读到（环境变量未设时）。
+    #[test]
+    fn mortis_repo_reads_config_when_env_unset() {
+        if std::env::var("TBA_MORTIS_REPO").is_ok() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("tba-mortis-repo-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store { root };
+        let mut cfg = store.load_config();
+        cfg.mortis_repo = "C:\\from-config-repo".to_string();
+        store.save_config(&cfg).unwrap();
+        assert_eq!(resolve_mortis_repo(&store).unwrap(), "C:\\from-config-repo");
+        let _ = std::fs::remove_dir_all(&store.root);
+    }
+
+    /// mortis_repo 两者都空时给出可操作的报错。
+    #[test]
+    fn mortis_repo_missing_returns_helpful_error() {
+        if std::env::var("TBA_MORTIS_REPO").is_ok() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("tba-mortis-repo-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store { root };
+        let err = resolve_mortis_repo(&store).unwrap_err();
+        assert!(err.contains("tba config --mortis-repo"), "报错要包含配置用法: {err}");
+        assert!(err.contains("TBA_MORTIS_REPO"), "报错要包含环境变量用法: {err}");
+        assert!(!err.contains("D:\\dev"), "报错里不能有写死的 D 盘路径: {err}");
+        let _ = std::fs::remove_dir_all(&store.root);
+    }
+
+    /// mortis_node 显式配置时优先于自动探测。
+    #[test]
+    fn mortis_node_reads_config_when_env_unset() {
+        if std::env::var("TBA_MORTIS_NODE").is_ok() {
+            return;
+        }
+        let root = std::env::temp_dir().join(format!("tba-mortis-node-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let store = Store { root };
+        let mut cfg = store.load_config();
+        cfg.mortis_node = "C:\\custom\\node.exe".to_string();
+        store.save_config(&cfg).unwrap();
+        assert_eq!(resolve_mortis_node(&store).unwrap(), "C:\\custom\\node.exe");
+        let _ = std::fs::remove_dir_all(&store.root);
+    }
+
+    /// serve 默认不可用，只有显式开关才放行；纯函数避免测试改进程环境变量。
+    #[test]
+    fn mcp_serve_is_disabled_by_default() {
+        assert!(!super::mcp_serve_enabled(None));
+        assert!(!super::mcp_serve_enabled(Some("true")));
+        assert!(!super::mcp_serve_enabled(Some("0")));
+        assert!(super::mcp_serve_enabled(Some("1")));
+        assert!(super::MCP_DISABLED_MESSAGE.contains("MCP 已禁用，请从 profile 移除 mcp-tba"));
     }
 
     /// Windows 路径含反斜杠，片段必须是能被客户端直接解析的合法 JSON。

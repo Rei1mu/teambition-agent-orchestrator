@@ -19,14 +19,14 @@
       config:
         id: tba
         name: tba模式
-        description: tba 队列通用模式（默认）；native 工具逐个调用，适合零/单次工具、要看原始输出、长工具调用；提问走 tba ask 发邮件。
+        description: tba 队列通用模式（默认）；native 工具逐个调用，适合零/单次工具、要看原始输出、长工具调用；
         order: 5
         plugins:
           - id: persona
             name: '@deepseek-ai/dsh-persona'
             config:
               prefix: You are a coding agent.
-              suffix: 'tba sub: pwsh-lite(command="tba sub", run_in_background=true). Keep it running: never job_output or job_kill it. Bridge wakes you.'
+              suffix: 'tba sub listener: serve_start();'
           - id: identity-shadow
             name: '@local/dsh-tba-preset/identity-shadow.js'
           # 注意：不要用 shadow 插件覆盖 tool:jobs。
@@ -57,6 +57,11 @@
               sampleOverCapGlobResults: false
           - id: tool-jobs
             name: '@deepseek-ai/dsh-tool-jobs'
+          # 不注册同名 section（同 scope duplicate 会抛错）；用 assemble 瀑布改写原文那一句。
+          - id: jobs-prompt-fix
+            name: '@local/dsh-tba-preset/jobs-prompt-fix.js'
+          - id: tba-tool-serve
+            name: '@local/dsh-tba-preset/tba-tool-serve.js'
           - id: skill-filesystem
             name: '@deepseek-ai/dsh-skill-filesystem'
             config:
@@ -68,7 +73,7 @@
             name: cordis:group
             group: true
             isolate:
-              compaction: true
+              compaction: 'tba-compaction'
               toolResultPruner: true
             config:
               - id: compaction-basic
@@ -130,8 +135,8 @@
           - id: persona
             name: '@deepseek-ai/dsh-persona'
             config:
-              prefix: You are a coding agent.
-              suffix: 'tba sub: pwsh-lite(command="tba sub", run_in_background=true). Keep it running: never job_output or job_kill it. Bridge wakes you. Tools run via run_code PTC; batch ps/grep/tba calls inside one program when practical.'
+              prefix: You are a agent.
+              suffix: 'tba sub listener: serve_start(); Tools run via run_code PTC; batch ps/grep/tba calls inside one program when practical.'
           - id: identity-shadow
             name: '@local/dsh-tba-preset/identity-shadow.js'
           - id: agent-instructions
@@ -158,6 +163,11 @@
               sampleOverCapGlobResults: false
           - id: tool-jobs
             name: '@deepseek-ai/dsh-tool-jobs'
+          # 不注册同名 section（同 scope duplicate 会抛错）；用 assemble 瀑布改写原文那一句。
+          - id: jobs-prompt-fix
+            name: '@local/dsh-tba-preset/jobs-prompt-fix.js'
+          - id: tba-tool-serve
+            name: '@local/dsh-tba-preset/tba-tool-serve.js'
           - id: skill-filesystem
             name: '@deepseek-ai/dsh-skill-filesystem'
             config:
@@ -214,4 +224,8 @@
             name: '@deepseek-ai/dsh-tool-office'
           - id: tool-executor-ptc
             name: '@deepseek-ai/dsh-tool-executor-ptc'
+
+- insert:
+    - id: dsh-tba-preset-client
+      name: '@local/dsh-tba-preset'
 

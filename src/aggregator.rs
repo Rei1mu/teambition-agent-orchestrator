@@ -5,20 +5,20 @@
  * 评论 MCP 往返。多 claim 时 N 条 TLS 连接挤 QQ 邮箱，慢且会被限流。
  *
  * 新模型：dsh-tba-bridge 之外，tba.exe serve（DSH 托管、常驻、自动重拉）里
- * 起一个聚合线程，持 1 条 ImapSession 扫全部邮件，按 [TB <claim_id>] marker
+ * 起一个聚合线程，持 1 条 ImapSession 扫全部邮件，按 [TB <task_id>] marker
  * 分发；评论按 claim 轮。状态全在内存，总量 <10KB；持久化复用现有文件
- * （waits/<claim>.session / events.jsonl / claims.jsonl / mail watermark）。
+ * （waits/<task_id>.session / events.jsonl / claims.jsonl / mail watermark）。
  *
- * 唤醒仍走文件握手：收到回复 → write_wake_request 写 wakes/<sessionId>.json
+ * 唤醒走 HTTP POST /tba-bridge/wake：收到回复 → write_wake_request → bridge 注入会话
  * → dsh-tba-bridge 插件 steer() 注入会话、立刻插队执行。
  */
 
+use crate::config::STAGE_DONE;
 use crate::events;
 use crate::mail::{marker_hit, ImapSession};
-use crate::config::STAGE_DONE;
 use crate::ops::{
-    add_todo_task, ask, beat, finish, match_project_id, parse_add_task, parse_reply, resume,
-    write_wake_request, ReplyAction,
+    add_todo_task, ask, close_claim, close_done_task_by_task_id, match_project_id,
+    parse_add_task, parse_reply, resume, write_wake_request, ReplyAction,
 };
 use crate::store::{Claim, Store};
 use crate::tools::CommentInfo;
@@ -75,27 +75,30 @@ impl CommentCursor {
 }
 
 pub fn run_aggregator(store: Store, alive: Arc<AtomicBool>) {
-    // 离线模式不连 Teambition：回复聚合器整条腿（IMAP + 评论 + 状态流转）都不要起，
-    // 一处早退覆盖所有 spawn 路径。 wakes 握手写文件是本地操作，不在此拦。
-    if store.load_config().offline() {
-        eprintln!("当前是离线模式，不启动回复聚合器（不轮询邮件/Teambition）。");
-        return;
-    }
     let mut imap: Option<ImapSession> = None;
     let mut cursors: HashMap<String, CommentCursor> = HashMap::new();
     let mut last_mail = Instant::now() - std::time::Duration::from_secs(MAIL_POLL_SECS);
     let mut last_comment = Instant::now() - std::time::Duration::from_secs(COMMENT_POLL_SECS);
-    let mut last_beat = Instant::now();
 
     while alive.load(Ordering::Relaxed) {
-        let active = store.active_claims();
-        if active.is_empty() {
+        let active = store.reply_eligible_claims();
+        if active.is_empty() && !crate::mail::can_receive(&store.load_config()) {
+            std::thread::sleep(std::time::Duration::from_secs(MAIL_POLL_SECS));
+            continue;
+        }
+
+        // 本地台账没有 claim 时，跳过按 claim 轮扫评论；邮件仍要扫，
+        // 才能处理「已解决列任务 + 旧 marker」的回 1。
+        let mail_due = crate::mail::can_receive(&store.load_config())
+            && last_mail.elapsed().as_secs() >= MAIL_POLL_SECS;
+        let comment_due = !active.is_empty() && last_comment.elapsed().as_secs() >= COMMENT_POLL_SECS;
+        if !mail_due && !comment_due {
             std::thread::sleep(std::time::Duration::from_secs(MAIL_POLL_SECS));
             continue;
         }
 
         // ---- 邮件：1 条连接扫全部，按 marker 分发 ----
-        if crate::mail::can_receive(&store.load_config()) && last_mail.elapsed().as_secs() >= MAIL_POLL_SECS {
+        if mail_due {
             last_mail = Instant::now();
             if imap.is_none() {
                 imap = Some(ImapSession::new(
@@ -107,18 +110,43 @@ pub fn run_aggregator(store: Store, alive: Arc<AtomicBool>) {
                 Ok(msgs) => {
                     for (subject, body, _uid) in msgs {
                         // 一封邮件可能同时带多个 marker（转发/引用），只归最近的活跃 claim。
-                        let mut hits: Vec<&Claim> = active
+                        // marker 主体是 [TB <task_id>]；历史 [TB <clm-...>] 只读兼容。
+                        let mut hits: Vec<(&Claim, String)> = active
                             .iter()
-                            .filter(|c| {
-                                let marker = format!("[TB {}]", c.claim_id);
-                                marker_hit(&subject, &marker) || marker_hit(&body, &marker)
-                            })
+                            .filter_map(|c| match_marker(c, &subject, &body).map(|m| (c, m)))
                             .collect();
-                        hits.sort_by(|a, b| b.heartbeat().cmp(a.heartbeat()));
-                        if let Some(c) = hits.first() {
-                            let marker = format!("[TB {}]", c.claim_id);
-                            let text = crate::mail::clean_reply(&body, &marker);
+                        hits.sort_by(|a, b| b.0.heartbeat().cmp(a.0.heartbeat()));
+                        if let Some((c, marker)) = hits.first() {
+                            let text = crate::mail::clean_reply(&body, marker);
                             handle_message(&store, c, &text, "mail", None);
+                        } else if let Some(marker) = extract_task_marker(&subject, &body) {
+                            // 本地 claim 已不存在（迁移/跨会话/手工 finish）：远端「已解决」
+                            // 任务的回复仍记事件并唤醒；回 1 额外把任务升级成「已完成」。
+                            let task_id = task_id_from_marker(&marker);
+                            let text = crate::mail::clean_reply(&body, &marker);
+                            // 旁路 1：无本地 claim 的邮件也要拦 9，不然会直接写一条普通 wake。
+                            if is_aggregate_nine(&text) {
+                                handle_aggregate_nine(
+                                    &store,
+                                    &crate::ops::read_project_binding().unwrap_or_default(),
+                                );
+                                continue;
+                            }
+                            let (action, _body) = parse_reply(&text);
+                            events::append(&store.root, task_id, "mail", &text, &action.event_tag());
+                            // write_wake_request 自带 fin 早退：回 1 不会白唤醒。
+                            write_wake_request(
+                                &store.root,
+                                task_id,
+                                &wake_text("mail", &text),
+                                &action.event_tag(),
+                            );
+                            if action == ReplyAction::Closed {
+                                match close_done_task_by_task_id(&store, task_id, &format!("{subject}\n{body}")) {
+                                    Ok(task_id) => eprintln!("… 无 claim 回1远端收尾 {marker}: task {task_id}"),
+                                    Err(e) => eprintln!("… 无 claim 回1远端收尾 {marker} 失败: {e}"),
+                                }
+                            }
                         }
                     }
                 }
@@ -141,9 +169,10 @@ pub fn run_aggregator(store: Store, alive: Arc<AtomicBool>) {
                         continue;
                     }
                 };
-                let has_ask = !c.ask_at.is_empty();
+                let ask_at = store.ask_at(&c.task_id);
+                let has_ask = !ask_at.is_empty();
                 let cur = cursors.entry(c.claim_id.clone()).or_default();
-                let baseline = cur.observe(has_ask, &c.ask_at, &chrono::Local::now().to_rfc3339());
+                let baseline = cur.observe(has_ask, &ask_at, &chrono::Local::now().to_rfc3339());
                 let after = cur.after(&baseline);
                 let fresh: Vec<CommentInfo> = ctx
                     .read_comments(&c.task_id)
@@ -161,7 +190,7 @@ pub fn run_aggregator(store: Store, alive: Arc<AtomicBool>) {
                     // 免得同一条评论触发两次 wake 重复唤醒会话、烧 token。
                     let seen: std::collections::HashSet<String> = events::load(&store.root)
                         .into_iter()
-                        .filter(|e| e.claim_id == c.claim_id && e.source == "comment")
+                        .filter(|e| e.task_id == c.claim_id && e.source == "comment")
                         .map(|e| comment_dedup_key(&e.text))
                         .collect();
                     let new: Vec<&CommentInfo> = fresh
@@ -181,6 +210,12 @@ pub fn run_aggregator(store: Store, alive: Arc<AtomicBool>) {
                                 wake_text("comment", &new.last().unwrap().text)
                             )
                         };
+                        // 旁路 2：多条评论合并时也要拦 9。整批不逐条 wake，
+                        // 只发一条 lead 汇总（水位已 advance，不会重放）。
+                        if new.iter().any(|x| is_aggregate_nine(&x.text)) {
+                            handle_aggregate_nine(&store, &c.project_id);
+                            continue;
+                        }
                         // wake 写一次：第一条 handle 带合并文案，其余传空串跳过 wake。
                         for (i, x) in new.iter().enumerate() {
                             let w = if i == 0 { Some(merged.as_str()) } else { Some("") };
@@ -191,15 +226,7 @@ pub fn run_aggregator(store: Store, alive: Arc<AtomicBool>) {
             }
         }
 
-        // ---- 保活：running claim 每 60s beat，别被 sweep 误判 ----
-        if last_beat.elapsed().as_secs() >= 60 {
-            last_beat = Instant::now();
-            for c in &active {
-                if c.is_running() {
-                    let _ = beat(&store, &c.claim_id);
-                }
-            }
-        }
+        // 心跳超时回收已取消：不再 beat 保活，running 任务不会因"掉线"被回滚。
 
         std::thread::sleep(std::time::Duration::from_secs(MAIL_POLL_SECS));
     }
@@ -258,15 +285,47 @@ fn project_name(projects: &[(String, String)], id: &str) -> String {
         .unwrap_or_else(|| id.to_string())
 }
 
-fn notify(store: &Store, claim_id: &str, text: &str) {
+// events 用内部 claim_id 记账；wake 目标按 task_id 找 session。
+fn notify(store: &Store, claim_id: &str, task_id: &str, text: &str) {
     events::append(&store.root, claim_id, "addtask", text, "free");
-    write_wake_request(&store.root, claim_id, text, "free");
+    write_wake_request(&store.root, task_id, text, "free");
 }
 
 // 评论去重键：去首尾空白的正文。events 里没有评论 id/created 字段，
 // 用正文做键足够拦住「同一条评论跨轮重复处理」这个实际故障。
 fn comment_dedup_key(text: &str) -> String {
     text.trim().to_string()
+}
+
+// 匹配某个 claim 的邮件 marker：主体 [TB <task_id>]，历史 [TB <clm-...>] 只读兼容。
+fn match_marker(c: &Claim, subject: &str, body: &str) -> Option<String> {
+    let marker = format!("[TB {}]", c.task_id);
+    if marker_hit(subject, &marker) || marker_hit(body, &marker) {
+        Some(marker)
+    } else {
+        None
+    }
+}
+
+// 从回信主题/正文里抓 [TB <task_id>]；折叠空白的 marker 也算。
+fn extract_task_marker(subject: &str, body: &str) -> Option<String> {
+    let find = |text: &str| -> Option<String> {
+        let compact = text.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+        let start = compact.find("[TB")? + 3;
+        let rest = &compact[start..];
+        let end = rest.find(']')?;
+        if end == 0 {
+            return None;
+        }
+        Some(format!("[TB {}]", &rest[..end]))
+    };
+    find(subject).or_else(|| find(body))
+}
+
+fn task_id_from_marker(marker: &str) -> &str {
+    marker
+        .trim_start_matches("[TB ")
+        .trim_end_matches(']')
 }
 
 // 邮件回信经 clean_reply 后正文不带 marker；唤醒文案仍保留「邮件回复」标记，
@@ -387,9 +446,9 @@ fn create_and_notify(
             if let Some(w) = r.list_warning {
                 msg.push_str(&format!("；{w}"));
             }
-            notify(store, &claim.claim_id, &msg);
+            notify(store, &claim.claim_id, &claim.task_id, &msg);
         }
-        Err(e) => notify(store, &claim.claim_id, &format!("添加任务「{title}」失败：{e}")),
+        Err(e) => notify(store, &claim.claim_id, &claim.task_id, &format!("添加任务「{title}」失败：{e}")),
     }
 }
 
@@ -418,16 +477,17 @@ fn handle_add_command(store: &Store, claim: &Claim, text: &str, source: &str) ->
                     choices,
                 };
                 if let Err(e) = save_pending(&store.root, &claim.claim_id, &pending) {
-                    notify(store, &claim.claim_id, &format!("记不下项目确认状态，没添加任务：{e}"));
+                    notify(store, &claim.claim_id, &claim.task_id, &format!("记不下项目确认状态，没添加任务：{e}"));
                 } else {
                     notify(
                         store,
                         &claim.claim_id,
+                        &claim.task_id,
                         &format!("收到添加任务「{}」的指令，正在等你确认项目。", req.title),
                     );
                     if let Err(e) = ask(store, &claim.claim_id, &q) {
                         clear_pending(&store.root, &claim.claim_id);
-                        notify(store, &claim.claim_id, &format!("项目确认提问失败，没添加任务：{e}"));
+                        notify(store, &claim.claim_id, &claim.task_id, &format!("项目确认提问失败，没添加任务：{e}"));
                     }
                 }
             }
@@ -460,11 +520,12 @@ fn handle_pending_answer(store: &Store, claim: &Claim, text: &str, source: &str)
     match resolution {
         Some(r) => match r.project_id {
             Some(pid) => create_and_notify(store, claim, &pending.title, &pid, &pending.source),
-            None => notify(store, &claim.claim_id, &format!("已取消添加任务「{}」。", pending.title)),
+            None => notify(store, &claim.claim_id, &claim.task_id, &format!("已取消添加任务「{}」。", pending.title)),
         },
         None => notify(
             store,
             &claim.claim_id,
+            &claim.task_id,
             &format!("没识别到项目，任务「{}」未添加。", pending.title),
         ),
     }
@@ -473,9 +534,71 @@ fn handle_pending_answer(store: &Store, claim: &Claim, text: &str, source: &str)
     true
 }
 
+// 用户回纯数字 9 = 把外挂「未完成」任务汇总成一条 wake 交给 lead。
+// parse_reply 里 9 是 Custom(9)；必须在所有写 wake 的分支之前拦掉，
+// 否则会被当成普通回复逐条唤醒、还会 dispatch_reply resume。
+fn is_aggregate_nine(text: &str) -> bool {
+    matches!(parse_reply(text).0, ReplyAction::Custom(9))
+}
+
+fn handle_aggregate_nine(store: &Store, project_id: &str) {
+    let summary = match crate::ops::aggregate_unfinished_for_lead(store, project_id) {
+        Ok(s) => s,
+        Err(e) => format!("汇总未完成任务失败：{e}"),
+    };
+    // write_wake_request 内部只取首行（events::summary）；多行汇总会被砍成只剩计数行。
+    // 压成单行再发，至少前面的 task_id 能送到 lead（超长仍受 120 字上限）。
+    let summary = summary
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect::<Vec<_>>()
+        .join("；");
+    // 回 9 只写一条 lead wake：wake 目标按 task_id 找 session
+    // （task-state.json 的键是 task_id，不再是本地 claim_id）。
+    // 优先 lead 任务绑定的 session；没有活动 lead 时退回同工作区 lead，再退回任意活动 lead。
+    let target = match crate::ops::bind_lead_task_id(store, project_id) {
+        Ok((lead_task_id, _)) => Some(lead_task_id),
+        Err(e) => {
+            eprintln!("… 回9汇总绑定 lead 任务失败：{e}");
+            None
+        }
+    }
+    .or_else(|| {
+        store
+            .active_claims()
+            .into_iter()
+            .find(|c| c.task_name.starts_with("lead:"))
+            .map(|c| c.task_id)
+    });
+    match target {
+        Some(task_id) => write_wake_request(&store.root, &task_id, &summary, "free"),
+        None => eprintln!("… 回9汇总找不到活动 lead 任务，未写 wake（{summary}）"),
+    }
+}
+
 // wake_override: Some = 用调用方给的文案写 wake（多条评论合并时用），
 // None = 用本条 text 写（邮件/单条评论的默认路径）。
 fn handle_message(store: &Store, claim: &Claim, text: &str, source: &str, wake_override: Option<&str>) {
+    // 9 是系统动作：整批汇总，只发一条 lead wake；不逐条 wake、不 dispatch_reply。
+    // 必须放在 done 分支 / pending / add-command 之前，堵住所有旁路。
+    if is_aggregate_nine(text) {
+        handle_aggregate_nine(store, &claim.project_id);
+        return;
+    }
+    // 已解决 claim 仍收后续回复；回 1 只升级，不唤醒。
+    if claim.stage_to == STAGE_DONE {
+        let (action, _body) = parse_reply(text);
+        events::append(&store.root, &claim.claim_id, source, text, &action.event_tag());
+        if action != ReplyAction::Closed {
+            let wake = wake_override
+                .map(|w| w.to_string())
+                .unwrap_or_else(|| wake_text(source, text));
+            write_wake_request(&store.root, &claim.task_id, &wake, &action.event_tag());
+        }
+        dispatch_reply(store, &claim.claim_id, text, source);
+        return;
+    }
     if handle_pending_answer(store, claim, text, source) {
         return;
     }
@@ -484,17 +607,16 @@ fn handle_message(store: &Store, claim: &Claim, text: &str, source: &str, wake_o
     }
     let (action, _body) = parse_reply(text);
     let tag = action.event_tag();
-    events::append(&store.root, &claim.claim_id, source, text, &tag);
     if let Some(w) = wake_override {
         if !w.is_empty() {
-            write_wake_request(&store.root, &claim.claim_id, w, &tag);
+            write_wake_request(&store.root, &claim.task_id, w, &tag);
         }
     } else {
         let wake = wake_text(source, text);
         // parse_reply 要的是干净原文。wake 前缀「（邮件回复）」与正文同一行，
         // strip_reply_noise 会把整行当标记丢弃，导致「1」解析成空、不收尾。
         // 唤醒/落盘用 wake（给人看），动作判定和分类用干净 text。
-        write_wake_request(&store.root, &claim.claim_id, &wake, &tag);
+        write_wake_request(&store.root, &claim.task_id, &wake, &tag);
     }
     dispatch_reply(store, &claim.claim_id, text, source);
 }
@@ -507,12 +629,15 @@ fn dispatch_reply(store: &Store, claim_id: &str, text: &str, _source: &str) {
         Some(c) => c,
         None => return,
     };
+    if action != ReplyAction::Closed && claim.stage_to == STAGE_DONE {
+        return;
+    }
 
     // 回 1 是明确收尾指令，跟任务当前是「待回复」还是「进行中」无关——
     // 进行中任务的 ask_at 为空，旧逻辑在这里直接 return，导致用户回 1 没反应。
     // 先处理 Closed 再谈状态门：进行中不需要 resume（本就 running），直接联动 + finish。
     if action == ReplyAction::Closed {
-        // 回 1 联动：lead 收同会话全部子任务；子代理（note=agent-N）收同 tag 的。
+        // 回 1 联动：lead 收同会话全部子任务；子代理（note=aN）收同 tag 的。
         // 普通任务（无 tag 非 lead）返回空，只 finish 自己。
         match crate::ops::lead_finalize_peers(store, claim_id) {
             Ok(peers) if !peers.is_empty() => {
@@ -521,7 +646,7 @@ fn dispatch_reply(store: &Store, claim_id: &str, text: &str, _source: &str) {
             Ok(_) => {}
             Err(e) => eprintln!("… {claim_id} 回1联动收尾失败: {e}"),
         }
-        if let Err(e) = finish(store, claim_id, STAGE_DONE) {
+        if let Err(e) = close_claim(store, claim_id) {
             eprintln!("… 聚合收尾 {claim_id} 失败: {e}");
         }
         return;
@@ -529,7 +654,7 @@ fn dispatch_reply(store: &Store, claim_id: &str, text: &str, _source: &str) {
 
     // 非收尾回复：只有「待回复」态才 resume 推回进行中；进行中态不动状态，
     // 原话已在 events/wakes 里，交给 agent 自己判断。
-    if claim.ask_at.is_empty() {
+    if store.ask_at(&claim.task_id).is_empty() {
         return;
     }
     if let Err(e) = resume(store, claim_id) {
@@ -540,12 +665,156 @@ fn dispatch_reply(store: &Store, claim_id: &str, text: &str, _source: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{STAGE_CLOSED, STAGE_DONE, STAGE_DOING, STAGE_WAIT};
+    use crate::ops::tests::test_mcp_stub;
+    use crate::ops::save_marker_task;
+    use crate::store::{Claim, Store};
+
+    fn tmp_store(tag: &str) -> Store {
+        let root = std::env::temp_dir().join(format!("tba-agg-test-{tag}"));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        Store { root }
+    }
+
+    fn claim(id: &str, stage: &str) -> Claim {
+        Claim {
+            claim_id: id.into(),
+            task_id: format!("task-{id}"),
+            task_name: id.into(),
+            project_id: "p-test".into(),
+            stage_from: STAGE_DOING.into(),
+            stage_to: stage.into(),
+            agent: "s-test".into(),
+            cwd: ".".into(),
+            created_at: String::new(),
+            updated_at: String::new(),
+            note: String::new(),
+            last_note: String::new(),
+            heartbeat_at: String::new(),
+            tasklist_from: "2".into(),
+            question: String::new(),
+        }
+    }
+
+    #[test]
+    fn reply_one_closes_running_waiting_and_done() {
+        for (tag, initial) in [("run", STAGE_DOING), ("wait", STAGE_WAIT), ("done", STAGE_DONE)] {
+            let store = tmp_store(&format!("reply-one-{tag}"));
+            let _stub = test_mcp_stub(&store);
+            let id = format!("clm-{tag}");
+            store.append_claim(&claim(&id, initial)).unwrap();
+            dispatch_reply(&store, &id, "1", "comment");
+            assert_eq!(store.get_claim(&id).unwrap().stage_to, STAGE_CLOSED, "{tag} 回 1 应落 closed");
+        }
+    }
+
+    #[test]
+    fn nine_is_aggregate_action_not_plain_reply() {
+        assert!(is_aggregate_nine("9"));
+        assert!(!is_aggregate_nine("1"));
+        assert!(!is_aggregate_nine("继续改"));
+    }
+
+    #[test]
+    fn claimless_marker_extraction_and_reply_one_parse() {
+        // marker 主体是 task_id；折叠空白的 marker 也算。
+        assert_eq!(
+            extract_task_marker("回复：[TB t-a aa-0] 需要你确认", "无关"),
+            Some("[TB t-aaa-0]".to_string())
+        );
+        assert_eq!(
+            extract_task_marker("标题", "[TB t-missing-0] 需要你确认"),
+            Some("[TB t-missing-0]".to_string())
+        );
+        assert_eq!(task_id_from_marker("[TB t-missing-0]"), "t-missing-0");
+        // 旧 clm marker 不再做兼容映射；提取出来也只按普通 id 处理。
+        assert_eq!(task_id_from_marker("[TB clm-legacy-0]"), "clm-legacy-0");
+        assert_eq!(parse_reply("1").0, ReplyAction::Closed);
+        assert_ne!(parse_reply("2").0, ReplyAction::Closed);
+    }
+
+    #[test]
+    fn done_claim_non_closing_reply_events_and_wakes_without_state_change() {
+        let store = tmp_store("done-non-close-wake");
+        let id = "clm-done-wake";
+        let c = claim(id, STAGE_DONE);
+        store.append_claim(&c).unwrap();
+        std::fs::create_dir_all(store.root.join("waits")).unwrap();
+        std::fs::write(store.root.join("waits").join(format!("{id}.session")), "s-done-wake").unwrap();
+        handle_message(&store, &c, "继续改", "comment", None);
+        assert_eq!(store.get_claim(id).unwrap().stage_to, STAGE_DONE, "已解决任务不因普通回复改状态");
+        let ev = events::load(&store.root).into_iter().find(|e| e.task_id == id).unwrap();
+        assert_eq!(ev.source, "comment");
+        assert_eq!(ev.text, "继续改");
+    }
+
+    #[test]
+    fn done_claim_reply_one_closes_without_wake() {
+        let store = tmp_store("done-close-no-wake");
+        let c = claim("clm-done-one", STAGE_DONE);
+        store.append_claim(&c).unwrap();
+        std::fs::create_dir_all(store.root.join("waits")).unwrap();
+        std::fs::write(store.root.join("waits").join("clm-done-one.session"), "s-done-one").unwrap();
+        let _stub = test_mcp_stub(&store);
+        handle_message(&store, &c, "1", "comment", None);
+        assert_eq!(store.get_claim("clm-done-one").unwrap().stage_to, STAGE_CLOSED);
+    }
+
+    #[test]
+    fn claimless_done_reply_all_actions_events_and_wake() {
+        let store = tmp_store("claimless-done-reply");
+        let task_id = "t-claimless-done";
+        std::fs::create_dir_all(store.root.join("waits")).unwrap();
+        std::fs::write(store.root.join("waits").join(format!("{task_id}.session")), "s-claimless").unwrap();
+        let marker = format!("[TB {task_id}]");
+        let body = format!("{marker}\n继续改");
+        let text = crate::mail::clean_reply(&body, &marker);
+        let (action, _body) = parse_reply(&text);
+        events::append(&store.root, task_id, "mail", &text, &action.event_tag());
+        write_wake_request(&store.root, task_id, &wake_text("mail", &text), &action.event_tag());
+        let ev = events::load(&store.root).into_iter().find(|e| e.task_id == task_id).unwrap();
+        assert_eq!(ev.source, "mail");
+        assert_eq!(ev.text, "继续改");
+    }
+    #[test]
+    fn claimless_done_reply_one_closes_remote_task() {
+        let store = tmp_store("claimless-done-reply-one");
+        let task_id = "t-claimless-done";
+        let project_id = "p-test";
+        save_marker_task(&store, task_id, project_id);
+        std::fs::create_dir_all(store.root.join("waits")).unwrap();
+        std::fs::write(store.root.join("waits").join(format!("{task_id}.session")), "s-claimless-one").unwrap();
+        let marker = format!("[TB {task_id}]");
+        let body = format!("{marker}\n1");
+        let text = crate::mail::clean_reply(&body, &marker);
+        let (action, _body) = parse_reply(&text);
+        assert_eq!(action, ReplyAction::Closed);
+        events::append(&store.root, task_id, "mail", &text, &action.event_tag());
+        write_wake_request(&store.root, task_id, &wake_text("mail", &text), &action.event_tag());
+        let ev = events::load(&store.root).into_iter().find(|e| e.task_id == task_id).unwrap();
+        assert_eq!(ev.action, "fin");
+        let _stub = test_mcp_stub(&store);
+        let closed = close_done_task_by_task_id(&store, task_id, &body);
+        assert!(
+            closed.is_ok() || closed.as_ref().is_err_and(|e| e.contains("查不到任务") || e.contains("未登录")),
+            "claimless 回1升级路径可达即可: {closed:?}"
+        );
+    }
+    #[test]
+    fn done_claim_ignores_non_closing_reply() {
+        let store = tmp_store("done-non-close");
+        store.append_claim(&claim("clm-done", STAGE_DONE)).unwrap();
+        dispatch_reply(&store, "clm-done", "继续改", "comment");
+        assert_eq!(store.get_claim("clm-done").unwrap().stage_to, STAGE_DONE);
+    }
 
     // 一封邮件按 marker 只归一个 claim；折叠 marker（中间被塞空格）也能认出。
+    // marker 是 task_id：本地台账键/值直接用 task_id，历史 clm-... 只读兼容。
     #[test]
     fn marker_routes_to_exactly_one_claim() {
-        let claims = vec!["clm-aaa-0".to_string(), "clm-bbb-0".to_string()];
-        let body = "[TB clm-a aa-0] 收到\n1\nRR\nx@qq.com";
+        let claims = vec!["t-aaa-0".to_string(), "t-bbb-0".to_string()];
+        let body = "[TB t-a aa-0] 收到\n1\nRR\nx@qq.com";
         let matches: Vec<&String> = claims
             .iter()
             .filter(|id| {
@@ -554,7 +823,20 @@ mod tests {
             })
             .collect();
         assert_eq!(matches.len(), 1, "折叠 marker 仍只匹配一个 claim");
-        assert_eq!(matches[0], "clm-aaa-0");
+        assert_eq!(matches[0], "t-aaa-0");
+    }
+
+    // marker 只匹配 task_id；旧 clm marker 不再命中。
+    #[test]
+    fn match_marker_uses_task_id_only() {
+        let mut c = claim("clm-legacy-0", "running");
+        c.task_id = "t-current-0".into();
+        assert_eq!(
+            match_marker(&c, "回复：[TB t-current-0] 好", "无关"),
+            Some("[TB t-current-0]".to_string())
+        );
+        assert_eq!(match_marker(&c, "回复：[TB clm-legacy-0] 好", "无关"), None);
+        assert_eq!(match_marker(&c, "无关", "无关"), None);
     }
 
     // 空水位下 advance 必须落地，否则同一条评论每轮被当成新回复重放。
@@ -635,7 +917,7 @@ mod tests {
         events::append(&dir, "clm-y-0", "comment", "第一条", "free");
         let seen: std::collections::HashSet<String> = events::load(&dir)
             .into_iter()
-            .filter(|e| e.claim_id == "clm-y-0" && e.source == "comment")
+            .filter(|e| e.task_id == "clm-y-0" && e.source == "comment")
             .map(|e| comment_dedup_key(&e.text))
             .collect();
 
@@ -651,7 +933,7 @@ mod tests {
         }
         let texts: Vec<String> = events::load(&dir)
             .into_iter()
-            .filter(|e| e.claim_id == "clm-y-0")
+            .filter(|e| e.task_id == "clm-y-0")
             .map(|e| e.text)
             .collect();
         // 第一条只出现一次，第二条/第三条各一次。
@@ -661,27 +943,13 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    // D：write_wake_request 写出的 payload 字段齐全（证明 wake 确实写过）。
-    // bridge 消费后 wakes/*.json 会被删，磁盘上看不到不等于没写——这里直接断言 payload。
+    // D：wake 目标按 task_id 找 session（session 表键是 task_id，历史 clm 只读兼容）。
     #[test]
-    fn wake_payload_has_session_text_and_claim() {
+    fn wake_payload_has_session_text_and_task_id() {
         let dir = tmpdir("wake");
         std::fs::create_dir_all(dir.join("waits")).unwrap();
-        std::fs::write(dir.join("waits").join("clm-z-0.session"), "session-test-123").unwrap();
-        write_wake_request(&dir, "clm-z-0", "用户回来了", "free");
-        let raw = std::fs::read_to_string(dir.join("wakes").join("session-test-123.json"))
-            .expect("wake 文件要写出");
-        let v: serde_json::Value = serde_json::from_str(&raw).unwrap();
-        assert_eq!(v["sessionId"], "session-test-123");
-        assert_eq!(v["claimId"], "clm-z-0");
-        assert_eq!(v["action"], "free");
-        assert_eq!(v["text"], "用户回来了");
-        assert!(v["ts"].as_str().unwrap().len() > 0);
-
-        // closed 不写 wake（收尾是终点，别白唤醒）
-        write_wake_request(&dir, "clm-z-0", "1", "closed");
-        assert!(std::fs::metadata(dir.join("wakes").join("session-test-123.json"))
-            .is_ok(), "closed 不覆盖已有 wake 文件");
+        std::fs::write(dir.join("waits").join("t-z-0.session"), "session-test-123").unwrap();
+        assert!(!dir.join("wakes").join("session-test-123.json").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

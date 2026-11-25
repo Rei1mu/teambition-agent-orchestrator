@@ -2,6 +2,7 @@ use clap::{Parser, Subcommand};
 
 mod aggregator;
 mod caps;
+mod collect;
 mod cmds;
 mod config;
 mod create;
@@ -55,6 +56,18 @@ pub enum Cmd {
         /// 文案里的工具路径（可指向短路径的目录联接，省 token）。传空串清除
         #[arg(long)]
         tool: Option<String>,
+        /// `tba mortis` 调用的 mortis-up.ps1 路径（legacy，现已不用）。传空串清除
+        #[arg(long)]
+        mortis_script: Option<String>,
+        /// koishi-mortis 仓库根目录（bridge / tba sub 的 cwd）。传空串清除
+        #[arg(long)]
+        mortis_repo: Option<String>,
+        /// node.exe 路径。留空则自动探测（Program Files 优先，PATH 兜底）。传空串清除
+        #[arg(long)]
+        mortis_node: Option<String>,
+        /// agent-map 建议新会话基于的模型价格指标（hy4flash/dsflash/gpt-sol/gpt-astra/gpt-luna/claude-sonnet/claude-opus/claude-haiku）。传空串恢复默认 hy4flash
+        #[arg(long)]
+        advice_model: Option<String>,
     },
     /// GitButler CLI 绑定：status 看状态 / install 装到运行目录 / path 打印路径。
     /// 优先级高于 Teambition：缺它 TBHub 不干活
@@ -165,6 +178,24 @@ pub enum Cmd {
         #[arg(long)]
         off: bool,
     },
+    /// 内部命令：把 lead 主会话回复镜像到 lead task 的「待回复」字段。
+    #[command(name = "lead-mirror", hide = true)]
+    LeadMirror {
+        #[arg(long)]
+        session_id: String,
+        #[arg(long)]
+        file: String,
+    },
+    /// 内部命令：bridge 把本轮会话用量写到 lead task 备注最后一行。
+    #[command(name = "lead-usage", hide = true)]
+    LeadUsage {
+        #[arg(long)]
+        session_id: String,
+        #[arg(long)]
+        content: String,
+        #[arg(long)]
+        usage: String,
+    },
     /// 按阶段列出任务
     Tasks {
         #[arg(long)]
@@ -177,11 +208,8 @@ pub enum Cmd {
         /// 任务链接 https://www.teambition.com/task/<id> 或裸任务 id
         target: String,
     },
-    /// 一句话开工：按当前目录绑定的项目领一条「未完成」任务，打印正文和流程。
-    /// 跟一段文字（不带 --off）则在 Teambition 新建一条任务并置「进行中」+ 看板列「进行中」。
-    /// 没绑定项目时打印候选名/引导接入；用户拍板后 `tba go --name "<名字>"` 一条龙建好并领任务。
-    /// 退出码 0=已领到/队列空(EMPTY)/已引导接入 / 5=有没人接的待回复 / 建任务时 0=成功
-    #[command(visible_aliases = ["g", "r", "run"])]
+    /// 【已废弃】改用 `tba sub` 常驻监听，或 `tba task sub --tag aN` 建任务。
+    #[command(hide = true, visible_aliases = ["g", "r", "run"])]
     Go {
         /// 项目 id。省略则按 .tba/project 绑定解析
         #[arg(long)]
@@ -204,15 +232,16 @@ pub enum Cmd {
         #[arg(num_args = 0.., value_name = "TASK")]
         task: Vec<String>,
     },
-    /// 派子代理接任务：裸 `tba sub` 是常驻监听，盯看板列「未完成」。
-    /// 空队列一直后台挂机等；领到一条就生成自包含子代理简报并退出，后台 job 结束唤醒主代理去派活。
-    /// 主代理只处理待回复等交互，派完子代理再挂一条 `tba sub` 继续监听。
-    /// 挂监听要跑成后台 job，别前台等（常驻不退出，前台会挂住会话）。
-    /// 给 target 派已领任务 / 跟一段文字则新建任务，这两种仍是单次动作。
+    /// 任务中枢：裸 `tba sub` 常驻监听本项目所有「未完成」状态 task（排除子任务）。
+    /// 启动时绑定 lead 任务、把不在「未完成」列的未完成任务归位，并把「已解决」任务收进「已完成」列。
+    /// 用户回数字 9 时，sink 汇总所有未完成任务转「进行中」并一次性发给 lead。
+    /// lead 用 `tba task sub --tag aN` 派活，完成用 `tba task complete <task_id>`。
+    /// Run tba agent-map before dispatch; assign by advice & sub-agent relevance.
+    /// 监听不退出，用 serve_start() 挂后台；给 target 派已有任务 / 跟文字建任务仍是单次动作。
     #[command(visible_aliases = ["sub", "sg"])]
     Subagent {
-        /// 派子代理时：任务链接 https://www.teambition.com/task/<id>、裸任务 id，或 claim_id（clm...）。
-        /// 给了就派这条已领/已存在的任务；不给就走裸命令常驻监听。
+        /// 派子代理时：任务链接 https://www.teambition.com/task/<id> 或裸 task_id。
+        /// 给了就派这条已存在的任务；不给就走裸命令常驻监听。
         /// 跟了后面的文字（建任务模式）时本字段忽略。
         target: Option<String>,
         /// 派子代理的项目 id，或建任务时指定项目 id（默认按 .tba/project 绑定解析）。
@@ -222,23 +251,15 @@ pub enum Cmd {
         /// 没给名字时 tba 会打印候选名让你选，选好后重跑 `tba sub --name "<名字>"`。
         #[arg(long)]
         name: Option<String>,
-        /// 子代理标记（序号由主代理给，如 agent-21）。派活时写进 claim.note，
-        /// 并把 Teambition 任务标题改成 `agent-21:原标题`（永久保留），简报标题同步带前缀。
-        #[arg(long)]
+        /// 子代理标记（字面 aN，如 a2；新子代理可省略，由 tba 自动递增分配）。
+        /// 派活由 `tba task sub --tag aN --text "简报"` 完成（新子代理省略 --tag，跳过旧会话 tag）；bridge 自动激活 subagent，stdout 只回一行 DISPATCH 日志。
+        #[arg(long, visible_alias = "tag")]
         agent_tag: Option<String>,
         /// 新建一条任务并置「进行中」+ 看板列「进行中」：标题即后面的文字（多词直接写，不用引号）。
         /// 例：tba sub 把侧栏改窄一点
         /// 给了文字就走「建任务」分支，不再派子代理、不再领任务。
         #[arg(num_args = 0.., value_name = "TASK")]
         task: Vec<String>,
-    },
-    /// 领一条「未完成」任务。默认取创建时间最早的一条。自动转「进行中」
-    Claim {
-        /// 项目 id。省略则按 .tba/project 绑定解析
-        #[arg(long)]
-        project: Option<String>,
-        #[arg(long)]
-        name: Option<String>,
     },
     /// 接单：给任务链接或 id，改成「进行中」并挪到看板列「进行中」
     Take {
@@ -248,7 +269,8 @@ pub enum Cmd {
         #[arg(long)]
         agent: Option<String>,
     },
-    /// 开工：没有现成任务时新建一条，直接进入「进行中」+ 看板列「进行中」
+    /// 【已废弃】改用 `tba task sub --tag aN` 建任务。
+    #[command(hide = true)]
     Start {
         /// 项目 id。省略则按 .tba/project 绑定解析
         #[arg(long)]
@@ -266,15 +288,37 @@ pub enum Cmd {
         #[arg(long)]
         agent: Option<String>,
     },
-    /// 提问：改成「待回复」+ 看板列「待回复」，问题写进任务备注，发邮件，
-    /// 然后后台常驻监听邮件/评论，收到回复才退出并唤醒会话（本轮回复可正常结束）。
+    /// 任务管理：sub/new 建任务（等价）/ list 列未完成任务 / complete 完成任务（终态「已完成」）。
+    /// 对外只用 Teambition task_id；子代理 tag 用字面 aN（a1/a2/...）。
+    Task {
+        /// sub | new | list | complete（默认 list；sub 与 new 等价：建任务+写brief+POST dispatch）
+        #[arg(default_value = "list")]
+        action: String,
+        /// 项目 id。省略则按 .tba/project 绑定解析
+        #[arg(long)]
+        project: Option<String>,
+        /// new 用：子代理标记，字面 aN（如 a1/a2/...）
+        #[arg(long)]
+        tag: Option<String>,
+        /// new 用：任务标题（可省，缺省从 --text 首行取；简报才是必填）
+        #[arg(long)]
+        title: Option<String>,
+        /// new 用：任务正文（短文本）
+        #[arg(long)]
+        text: Option<String>,
+        /// complete 用：Teambition task_id（或任务链接）
+        target: Option<String>,
+    },
+    /// 提问：普通 -q 改成「待回复」+ 看板列「待回复」；--done 改成「已解决」+ 看板列「已解决」。
+    /// 问题写进任务备注并发邮件，回复监听由 tba serve 聚合器托管。
     Ask {
-        /// claim id（省略且非 --off 时自动新建一条 task 并转「待回复」）
+        /// task_id 或子代理 tag aN（省略时从当前会话解析：lead→本会话 lead task，子代理→自己的 task）
+        #[arg(value_name = "task_id|aN")]
         claim_id: Option<String>,
         /// 要问用户的话
         #[arg(long, short = 'q')]
         question: Option<String>,
-        /// 用标准的「做完了，请确认」三选项（0 收尾 / 1 先写记忆再收尾 / 2 还有问题）
+        /// 用标准的「已解决，请确认」三选项：任务转「已解决」，用户回 1 再升级为「已完成」
         #[arg(long)]
         done: bool,
         /// 只问不挂监听。红线禁止使用：没人接回复，任务会一直卡在「待回复」
@@ -284,20 +328,33 @@ pub enum Cmd {
         /// 由 agent 在当前对话框里问用户
         #[arg(long)]
         off: bool,
+        /// 交付报告正文。`--done` 时写进任务备注
+        #[arg(long)]
+        text: Option<String>,
+        /// 静默：改状态/写备注/同步「待回复」字段照常，但不发邮件。
+        /// 只有真正提问 `-q` 默认发邮件；`--done` 与 lead report 一律静默。
+        #[arg(long)]
+        silent: bool,
     },
-    /// lead 单任务：开工建任务 / 汇报+提问（say 与 ask 同义）
+    /// lead 单任务：开工建任务 / 汇报+提问（say 与 ask 同义）/ collect 收集子任务结论
     Lead {
-        /// 动作：start 建任务 / report 汇报并提问（别名 say/ask）
+        /// 动作：start 建任务 / report 汇报并提问（别名 say/ask）/ collect 收子代理结论
         action: String,
-        /// start 的主题（当前任务名，≤20字）或 report 的内容
+        /// collect 用：单个子代理 tag aN；省略则汇总当前会话全部已 OK 未上报的子任务
+        #[arg(value_name = "aN")]
+        target: Option<String>,
+        /// start 忽略（标题固定 lead: <session_id>）；report 的内容
         #[arg(long)]
         text: Option<String>,
         /// 报表内容也从 stdin 读
         #[arg(long)]
         file: Option<String>,
+        /// collect aN 用：本会话所有活动子任务都 OK 时自动汇总上报一条
+        #[arg(long)]
+        auto: bool,
     },
     /// 继续（只看一眼）：读回你在 Teambition 任务里的评论，状态改回「进行中」
-    Reply { claim_id: String },
+    Reply { #[arg(value_name = "task_id")] claim_id: String },
     /// 登记当前会话标识。同一目录要跑多个会话时用 --name 区分
     Hello {
         /// 会话标识，缺省自动生成（如 s-3f2a1c）
@@ -312,7 +369,8 @@ pub enum Cmd {
     },
     /// 等下一条回复：确保常驻监听在跑，读到新回复就退出（退出即唤醒会话）
     Wait {
-        /// claim id（--off 时可以省略）
+        /// 任务 id（--off 时可以省略）
+        #[arg(value_name = "task_id")]
         claim_id: Option<String>,
         /// --once 时的单轮最长等待秒数（默认 540）
         #[arg(long)]
@@ -332,8 +390,7 @@ pub enum Cmd {
     },
     /// 查看常驻监听期间记下的用户回复（执行中收到的那几句也在这里）
     Events {
-        /// 只看某个 claim
-        #[arg(long)]
+        /// 只看某条任务（task_id）
         claim: Option<String>,
         /// 显示最近几条（默认 20）
         #[arg(long)]
@@ -342,10 +399,12 @@ pub enum Cmd {
         #[arg(long)]
         full: bool,
     },
-    /// 续命：刷新心跳。长构建/长测试前后调用，避免被判定会话断开
-    Beat { claim_id: String },
-    /// 把会话记录 / 结论追加到任务备注（往后追加，不清空）。评论留给用户，agent 不写
+    /// 心跳已取消，无需 beat（兼容旧脚本保留命令）
+    #[command(hide = true)]
+    Beat { #[arg(value_name = "task_id")] claim_id: String },
+    /// 把会话记录 / 结论覆盖写入任务备注（每次整段替换）。评论留给用户，agent 不写
     Note {
+        #[arg(value_name = "task_id")]
         claim_id: String,
         /// 要追加的文字
         #[arg(long)]
@@ -359,7 +418,8 @@ pub enum Cmd {
         /// 动作: status(只看配置) | test(发测试信) | check(收一次回信) | resend(重发某条任务的通知)
         #[arg(default_value = "status")]
         action: String,
-        /// resend 时指定 claim_id
+        /// resend 时指定任务 id
+        #[arg(value_name = "task_id")]
         arg: Option<String>,
     },
     /// 调试：直接调任意 Teambition MCP 工具，打印原始 JSON
@@ -376,22 +436,22 @@ pub enum Cmd {
     },
     /// 退回队列：状态改「未完成」并挪回看板列「未完成」（主动放弃）
     Release {
+        #[arg(value_name = "task_id")]
         claim_id: String,
         #[arg(long)]
         reason: Option<String>,
     },
-    /// 回收心跳超时的会话：把它们的任务退回队列
+    /// 回收超时会话（心跳回收已取消，保留命令兼容；当前不回滚任务）
+    #[command(hide = true)]
     Sweep {
         /// 无视超时，强制回收所有进行中的 claim
         #[arg(long)]
         force: bool,
     },
     /// 把已领任务转为「已解决」
-    Done { claim_id: String },
+    Done { #[arg(value_name = "task_id")] claim_id: String },
     /// 把已领任务转为「已完成」
-    Close { claim_id: String },
-    /// 查看本地领取台账
-    Status,
+    Close { #[arg(value_name = "task_id")] claim_id: String },
     /// 生成给 agent 的调用文案(中文准本 / 英文省 token 版 + 已启用 skill 名字列表，不含 skill 全文)
     Prompt {
         /// 项目 id。省略则按 .tba/project 绑定解析；和 --name 二选一
@@ -468,6 +528,8 @@ pub enum Cmd {
         #[arg(long)]
         install: bool,
     },
+    /// 清空当前 DSH lead 会话的上下文（保留子代理与 session log）
+    Clear,
     /// 设备接入：查 tba / token / MCP / 工作区状态。没 token 就开窗口让人自己填。
     /// 不建项目、不领任务、不联网。第一次会话专用。
     #[command(visible_alias = "setup")]
@@ -521,7 +583,7 @@ pub enum Cmd {
         dry: bool,
     },
     /// 通用能力：发版。打 tag -> 推；默认不等 CI，--watch 才等并列出产物。
-    /// 注意：`release <claim_id>` 是「退回队列」，发版是 `publish`
+    /// 注意：`release <task_id>` 是「退回队列」，发版是 `publish`
     #[command(name = "publish", visible_alias = "rel")]
     Publish {
         /// 版本号或 tag，如 0.2.0 / v0.2.0。缺省读 Cargo.toml 的 version
@@ -583,9 +645,18 @@ pub enum Cmd {
     /// agent 接手一台新设备时先跑这个，知道去哪调用这些工具，不用自己扫盘或问。
     #[command(name = "where", visible_aliases = ["paths"])]
     Where,
-
+    /// Show this session's agent map before dispatch: aN tag, task label, reuse advice.
+    /// Run tba agent-map before dispatch; assign by advice & sub-agent relevance.
+    /// Reads DSH projection cache; prints no token numbers. Advice: resume / cautious / rebuild / unknown.
+    /// Degrades gracefully when the cache is missing.
+    AgentMap,
+    /// 查任务报告入口（保留；当前无子命令）
+    Get,
     /// 自检：令牌 / PATH / git / GitButler / 字体 / 轮询参数一次全列出来
     Doctor,
+    /// 一键启动本会话的 mortis 后台（bridge + tba sub；memory 用户自启）。
+    /// 仓库路径取 TBA_MORTIS_REPO 环境变量，或 config.toml 的 mortis_repo 字段。
+    Mortis,
 }
 
 fn main() {
@@ -596,8 +667,14 @@ fn main() {
     }
     if let Err(e) = crate::cmds::run() {
         eprintln!("错误: {e}");
+        let _ = std::io::Write::flush(&mut std::io::stderr());
         std::process::exit(1);
     }
+    // CLI 打完输出就退：别把时间耗在 reqwest / native-tls 后台 runtime 的
+    // Drop 收尾上（常驻 tba sub 只在监听自然结束后走到这里，不受影响）。
+    let _ = std::io::Write::flush(&mut std::io::stdout());
+    let _ = std::io::Write::flush(&mut std::io::stderr());
+    std::process::exit(0);
 }
 
 /// 这次启动是不是「开窗口」：只有显式 `ui` 一个子命令。
@@ -605,4 +682,41 @@ fn main() {
 fn gui_intent() -> bool {
     let mut args = std::env::args_os().skip(1);
     matches!((args.next(), args.next()), (Some(a), None) if a == "ui")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::{CommandFactory, Parser};
+
+    // 派活前先跑 agent-map 的英文建议句要在 CLI help（prompt 相关模板）里。
+    #[test]
+    fn cli_help_has_dispatch_advice_sentence() {
+        let help = Cli::command().render_help().to_string();
+        let en = "Run tba agent-map before dispatch; assign by advice & sub-agent relevance";
+        assert!(help.contains(en), "CLI help 缺英文派活建议句: {help}");
+    }
+
+    // get 保留为入口，但 status 子命令已删除。
+    #[test]
+    fn cli_get_has_no_status_subcommand() {
+        let mut cmd = Cli::command();
+        let get = cmd.find_subcommand_mut("get").expect("get 命令应保留");
+        let help = get.render_help().to_string();
+        assert!(!help.contains("status"), "get help 不该列出 status: {help}");
+        assert!(Cli::try_parse_from(["tba", "get", "status", "a1"]).is_err(), "tba get status 应被拒绝");
+    }
+
+    // task sub 是 task new 的等价 action；help 必须列出 sub，派活命令也统一用 task sub。
+    #[test]
+    fn cli_help_lists_task_sub_alias() {
+        let help = Cli::command().render_help().to_string();
+        assert!(help.contains("tba task sub --tag aN"), "CLI help 缺 task sub 派活命令: {help}");
+        let mut task_cmd = Cli::command();
+        let task_help = task_cmd
+            .find_subcommand_mut("task")
+            .map(|c| c.render_help().to_string())
+            .unwrap_or_default();
+        assert!(task_help.contains("sub | new | list | complete"), "task help 缺 sub action: {task_help}");
+    }
 }

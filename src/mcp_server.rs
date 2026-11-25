@@ -5,147 +5,7 @@ use serde_json::{json, Value};
 use std::io::{BufRead, Write};
 
 fn tool_defs() -> Value {
-    json!([
-        {
-            "name": "list_projects",
-            "description": "列出 Teambition 企业下所有项目。返回项目 id 和名称。",
-            "inputSchema": {"type": "object", "properties": {}}
-        },
-        {
-            "name": "list_project_skills",
-            "description": "列出某项目的所有 skill（按任务类型 skill 筛选，不限阶段），含本地开关状态。",
-            "inputSchema": {"type": "object", "properties": {
-                "project_id": {"type": "string", "description": "项目 ID"}
-            }, "required": ["project_id"]}
-        },
-        {
-            "name": "set_switch",
-            "description": "打开或关闭某项目的某个 skill。开关只存本地。",
-            "inputSchema": {"type": "object", "properties": {
-                "project_id": {"type": "string"},
-                "skill": {"type": "string", "description": "skill 名称"},
-                "on": {"type": "boolean", "description": "true 开，false 关"}
-            }, "required": ["project_id", "skill", "on"]}
-        },
-        {
-            "name": "list_tasks",
-            "description": "列出某项目指定阶段(或全部)的任务。",
-            "inputSchema": {"type": "object", "properties": {
-                "project_id": {"type": "string"},
-                "stage": {"type": "string", "description": "阶段名。留空列全部。可选: 未完成/进行中/待回复/已解决/已完成/skill/mem"}
-            }, "required": ["project_id"]}
-        },
-        {
-            "name": "ensure_stages",
-            "description": "确保项目有 7 个工作流状态: 未完成/进行中/待回复/已解决/已完成/skill/mem。缺的会自动创建。",
-            "inputSchema": {"type": "object", "properties": {
-                "project_id": {"type": "string"}
-            }, "required": ["project_id"]}
-        },
-        {
-            "name": "claim_task",
-            "description": "领取一条「未完成」任务（只从看板列1的队列里领）。默认取创建时间最早的一条。自动把任务转为「进行中」并挪到看板列2，记录 claim_id。幂等。",
-            "inputSchema": {"type": "object", "properties": {
-                "project_id": {"type": "string"},
-                "task_name": {"type": "string", "description": "可选。按标题包含匹配挑选任务。留空取最早。"}
-            }, "required": ["project_id"]}
-        },
-        {
-            "name": "take_task",
-            "description": "接单：给任务链接(https://www.teambition.com/task/<id>)或任务 id，改成「进行中」并挪到看板列2。任务已完成/已关闭会拒绝。幂等。",
-            "inputSchema": {"type": "object", "properties": {
-                "target": {"type": "string", "description": "任务链接或任务 id"},
-                "agent": {"type": "string", "description": "可选。谁接的。"}
-            }, "required": ["target"]}
-        },
-        {
-            "name": "start_task",
-            "description": "开工：没有现成任务时新建一条，直接进入「进行中」并挪到看板列2，返回 claim_id。同名任务已有活动 claim 时幂等复用。",
-            "inputSchema": {"type": "object", "properties": {
-                "project_id": {"type": "string"},
-                "title": {"type": "string", "description": "任务标题"},
-                "note": {"type": "string", "description": "可选。任务正文（markdown）"},
-                "agent": {"type": "string", "description": "可选。谁开工的。"}
-            }, "required": ["project_id", "title"]}
-        },
-        {
-            "name": "ask_user",
-            "description": "提问：任务转「待回复」+ 看板列3，问题写进任务备注并发邮件；回复由 tba serve 聚合器托管。优先用 CLI `tba ask <claim_id> -q`（MCP 路径拿不到 DSH_SESSION_ID，可能唤醒旧会话），此工具仅作兼容备用。自定义选项从 3 起编号，1/2 系统保留。",
-            "inputSchema": {"type": "object", "properties": {
-                "claim_id": {"type": "string"},
-                "question": {"type": "string", "description": "要问用户的话（纯文本选项从 3 起编号；1/2 系统保留）"}
-            }, "required": ["claim_id", "question"]}
-        },
-        {
-            "name": "resume_task",
-            "description": "继续：读回用户在任务里的评论回复，把状态改回「进行中」（仍在列2）。",
-            "inputSchema": {"type": "object", "properties": {
-                "claim_id": {"type": "string"}
-            }, "required": ["claim_id"]}
-        },
-        {
-            "name": "beat_task",
-            "description": "续命：刷新 claim 心跳。长构建/长测试前后调用，避免被判定会话断开而退回队列。",
-            "inputSchema": {"type": "object", "properties": {
-                "claim_id": {"type": "string"}
-            }, "required": ["claim_id"]}
-        },
-        {
-            "name": "release_task",
-            "description": "退回队列：状态改「未完成」并挪回看板列1（主动放弃）。",
-            "inputSchema": {"type": "object", "properties": {
-                "claim_id": {"type": "string"},
-                "reason": {"type": "string", "description": "可选。退回原因，会写成任务评论。"}
-            }, "required": ["claim_id"]}
-        },
-        {
-            "name": "sweep_tasks",
-            "description": "回收心跳超时的会话：把它们的任务退回 未完成 + 列1。",
-            "inputSchema": {"type": "object", "properties": {
-                "force": {"type": "boolean", "description": "无视超时，强制回收所有进行中的 claim"}
-            }}
-        },
-        {
-            "name": "complete_task",
-            "description": "把已领取任务转为「已解决」。",
-            "inputSchema": {"type": "object", "properties": {
-                "claim_id": {"type": "string"}
-            }, "required": ["claim_id"]}
-        },
-        {
-            "name": "close_task",
-            "description": "把已领取任务转为「已完成」。",
-            "inputSchema": {"type": "object", "properties": {
-                "claim_id": {"type": "string"}
-            }, "required": ["claim_id"]}
-        },
-        {
-            "name": "read_memory",
-            "description": "读取某项目的共享记忆(所有文件)。",
-            "inputSchema": {"type": "object", "properties": {
-                "project_id": {"type": "string"}
-            }, "required": ["project_id"]}
-        },
-        {
-            "name": "write_memory",
-            "description": "写某项目的共享记忆。给 file 时覆盖该文件，不给则追加到 notes.md。",
-            "inputSchema": {"type": "object", "properties": {
-                "project_id": {"type": "string"},
-                "content": {"type": "string"},
-                "file": {"type": "string", "description": "可选。文件名，如 progress.md"}
-            }, "required": ["project_id", "content"]}
-        },
-        {
-            "name": "get_agent_prompt",
-            "description": "生成给 agent 的调用文案。含已启用的 skill、共享记忆目录、开工/领任务命令。给了 task 就写进文案让 agent 走 start 新建任务；不给则让 agent 去队列领。",
-            "inputSchema": {"type": "object", "properties": {
-                "project_id": {"type": "string"},
-                "project_name": {"type": "string", "description": "可选。项目显示名。"},
-                "task": {"type": "string", "description": "可选。本次任务正文(markdown)。给了就走 start 新建任务。"},
-                "task_title": {"type": "string", "description": "可选。本次任务标题。留空从 task 首行推断。"}
-            }, "required": ["project_id"]}
-        }
-    ])
+    json!([])
 }
 
 fn arg_str(args: &Value, key: &str) -> Result<String, String> {
@@ -153,6 +13,11 @@ fn arg_str(args: &Value, key: &str) -> Result<String, String> {
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
         .ok_or_else(|| format!("缺少参数 {key}"))
+}
+
+// MCP 对外只用 task_id。
+fn arg_task_id(args: &Value) -> Result<String, String> {
+    arg_str(args, "task_id")
 }
 
 // 本次 MCP 会话的标识。写进 claim.agent，用来判断「这条任务属于哪个会话」。
@@ -238,16 +103,6 @@ fn dispatch(store: &Store, name: &str, args: &Value) -> Value {
             let lines: Vec<String> = stages.iter().map(|s| format!("{}\t{}", s.id, s.name)).collect();
             Ok(lines.join("\n"))
         }
-        "claim_task" => {
-            let pid = arg_str(args, "project_id")?;
-            let tn = args.get("task_name").and_then(|v| v.as_str());
-            let _ = sweep(store, false);
-            let c = claim(store, &pid, tn, &session_tag(), false)?;
-            Ok(format!(
-                "claim_id: {}\ntask_id: {}\ntask_name: {}\n状态: {} -> {}",
-                c.claim_id, c.task_id, c.task_name, c.stage_from, c.stage_to
-            ))
-        }
         "take_task" => {
             let target = arg_str(args, "target")?;
             let agent = args
@@ -259,11 +114,10 @@ fn dispatch(store: &Store, name: &str, args: &Value) -> Value {
             let c = &r.claim;
             let mut out = String::new();
             if r.existed {
-                out.push_str("该任务已被领取，复用原 claim（幂等）\n");
+                out.push_str("该任务已被领取，复用原任务（幂等）\n");
             }
             out.push_str(&format!(
-                "claim_id: {}\ntask_id: {}\ntask_name: {}\nproject: {}\n状态: {} -> {}\n看板列: {} -> {}\n",
-                c.claim_id,
+                "task_id: {}\ntask_name: {}\nproject: {}\n状态: {} -> {}\n看板列: {} -> {}\n",
                 c.task_id,
                 c.task_name,
                 c.project_id,
@@ -290,11 +144,10 @@ fn dispatch(store: &Store, name: &str, args: &Value) -> Value {
             let c = &r.claim;
             let mut out = String::new();
             if r.existed {
-                out.push_str("同名任务已开工，复用原 claim（幂等）\n");
+                out.push_str("同名任务已开工，复用原任务（幂等）\n");
             }
             out.push_str(&format!(
-                "claim_id: {}\ntask_id: {}\ntask_name: {}\n状态: {} -> {}\n看板列: {} -> {}\n",
-                c.claim_id,
+                "task_id: {}\ntask_name: {}\n状态: {} -> {}\n看板列: {} -> {}\n",
                 c.task_id,
                 c.task_name,
                 c.stage_from,
@@ -308,17 +161,24 @@ fn dispatch(store: &Store, name: &str, args: &Value) -> Value {
             Ok(out)
         }
         "ask_user" => {
-            let cid = arg_str(args, "claim_id")?;
+            let cid = arg_task_id(args)?;
             let q = arg_str(args, "question")?;
             let c = ask(store, &cid, &q)?;
+            let cfg = store.load_config();
+            let (state, list) = if c.stage_to == STAGE_DONE {
+                (STAGE_DONE, cfg.tasklist_done)
+            } else {
+                (STAGE_WAIT, cfg.tasklist_wait)
+            };
             Ok(format!(
-                "已提问。任务「{}」现在是「待回复」，看板列「{}」；问题已写进任务备注，回复监听由 tba serve 聚合器托管。注意：MCP 路径可能唤醒旧会话，提问优先用 CLI `tba ask <claim_id> -q`。",
+                "已提问。任务「{}」现在是「{}」，看板列「{}」；问题已写进任务备注，回复监听由 tba serve 聚合器托管。注意：MCP 路径可能唤醒旧会话，提问优先用 CLI `tba ask <task_id> -q`。",
                 c.task_name,
-                store.load_config().tasklist_wait
+                state,
+                list
             ))
         }
         "resume_task" => {
-            let cid = arg_str(args, "claim_id")?;
+            let cid = arg_task_id(args)?;
             let (c, replies) = resume(store, &cid)?;
             let mut out = format!(
                 "任务「{}」已改回「进行中」，仍在看板列「{}」。\n",
@@ -336,12 +196,12 @@ fn dispatch(store: &Store, name: &str, args: &Value) -> Value {
             Ok(out)
         }
         "beat_task" => {
-            let cid = arg_str(args, "claim_id")?;
-            let c = beat(store, &cid)?;
-            Ok(format!("已续命: {} ({})", c.claim_id, c.state))
+            // 心跳超时回收已取消：保留工具名兼容旧脚本，不再续命。
+            let _cid = arg_task_id(args)?;
+            Ok("心跳已取消，无需 beat".to_string())
         }
         "release_task" => {
-            let cid = arg_str(args, "claim_id")?;
+            let cid = arg_task_id(args)?;
             let reason = args.get("reason").and_then(|v| v.as_str()).unwrap_or("");
             let c = release(store, &cid, reason)?;
             Ok(format!(
@@ -351,28 +211,24 @@ fn dispatch(store: &Store, name: &str, args: &Value) -> Value {
             ))
         }
         "sweep_tasks" => {
-            let force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
-            let done = sweep(store, force)?;
-            if done.is_empty() {
-                Ok("没有需要回收的会话。".to_string())
-            } else {
-                Ok(done.join("\n"))
-            }
+            // 心跳超时回收已取消：sweep 现在返回空，保留工具名兼容旧脚本。
+            let _force = args.get("force").and_then(|v| v.as_bool()).unwrap_or(false);
+            Ok("心跳超时回收已取消，无需 sweep。".to_string())
         }
         "complete_task" => {
-            let cid = arg_str(args, "claim_id")?;
+            let cid = arg_task_id(args)?;
             let c = finish(store, &cid, STAGE_DONE)?;
             Ok(format!(
-                "任务「{}」已转为「已解决」。claim_id: {}",
-                c.task_name, c.claim_id
+                "任务「{}」已转为「已解决」。task_id: {}",
+                c.task_name, c.task_id
             ))
         }
         "close_task" => {
-            let cid = arg_str(args, "claim_id")?;
+            let cid = arg_task_id(args)?;
             let c = finish(store, &cid, STAGE_CLOSED)?;
             Ok(format!(
-                "任务「{}」已转为「已完成」。claim_id: {}",
-                c.task_name, c.claim_id
+                "任务「{}」已转为「已完成」。task_id: {}",
+                c.task_name, c.task_id
             ))
         }
         "read_memory" => {
@@ -562,7 +418,7 @@ pub fn serve(store: &Store) -> Result<(), String> {
     let mine: Vec<crate::store::Claim> = store
         .active_claims()
         .into_iter()
-        .filter(|c| c.agent == tag && c.is_running())
+        .filter(|c| c.agent == tag && c.running())
         .collect();
     for c in mine {
         let _ = release(

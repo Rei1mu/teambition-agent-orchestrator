@@ -531,12 +531,15 @@ pub struct ProjectInfo {
 pub struct StageInfo {
     pub id: String,
     pub name: String,
-    /// 工作流状态类型：start（起始态，任务只能建在这里）/ end / 空（未知）。
+    /// 工作流状态类型：start（起始态，任务只能建在这里）/ end / unset / 空（未知）。
     /// 真实 Teambition 的 tfs 才有这个概念，mock 没有，为空。
     pub kind: String,
+    /// 工作流状态排序值。带 `_id` 就地改 kind 时原样带回，避免状态顺序漂移。
+    /// mock 没有这个字段，为空字符串。
+    pub pos: String,
 }
 
-// 任务列表（看板列）。新版 MCP 可查、可建、可改名（`ops::ensure_tasklists` 自动补 5 个中文列、改老数字列名）。
+// 任务列表（看板列）。新版 MCP 可查、可建、可改名（`ops::ensure_tasklists` 自动补 6 个中文列、改老数字列名）。
 #[derive(Clone)]
 pub struct ListInfo {
     pub id: String,
@@ -567,6 +570,9 @@ pub struct TaskInfo {
     /// 当前 skill / 记忆都改用工作流状态标记，这个维度暂时不参与判断，但保留解析。
     #[allow(dead_code)]
     pub sfc_id: String,
+    /// 父任务 id（子任务标记）。project.task-query 返回 parentTaskId 时填这里；
+    /// 列「未完成」任务时必须排除非空值，别把子任务当独立任务派给 agent。
+    pub parent_task_id: String,
     pub created: String,
     /// 任务标签名（tagNames）。当前流程不用标签识别，保留解析备用。
     #[allow(dead_code)]
@@ -586,7 +592,8 @@ pub fn parse_stage(v: &Value) -> Option<StageInfo> {
     )?;
     let name = get_str(v, &["name", "title", "stageName", "value"])?;
     let kind = get_str(v, &["kind", "type"]).unwrap_or_default();
-    Some(StageInfo { id, name, kind })
+    let pos = get_str(v, &["pos", "position"]).unwrap_or_default();
+    Some(StageInfo { id, name, kind, pos })
 }
 
 pub fn parse_task(v: &Value) -> Option<TaskInfo> {
@@ -625,6 +632,9 @@ pub fn parse_task(v: &Value) -> Option<TaskInfo> {
         &["sfcId", "sfc_id", "taskTypeId", "taskType", "type"],
     )
     .unwrap_or_default();
+    // 子任务标记。Teambition 官方字段是 parentTaskId；兼容几个老 mock 别名。
+    let parent_task_id = get_str(v, &["parentTaskId", "parent_id", "parentId", "parent"])
+        .unwrap_or_default();
     let created = get_str(
         v,
         &["created", "createdAt", "createTime", "created_time", "createdDate"],
@@ -638,6 +648,7 @@ pub fn parse_task(v: &Value) -> Option<TaskInfo> {
         stage_id,
         list_id,
         sfc_id,
+        parent_task_id,
         created,
         tags,
     })
@@ -714,6 +725,18 @@ mod tests {
     }
 
     // 覆盖值写错（工具改名/手滑）时退回自动识别，并且要记下来告诉用户。
+    #[test]
+    fn parse_stage_keeps_pos_for_inplace_kind_update() {
+        let s = parse_stage(&json!({
+            "id": "tfs-done",
+            "name": "已解决",
+            "kind": "end",
+            "pos": 327680
+        })).unwrap();
+        assert_eq!(s.pos, "327680");
+        assert_eq!(s.kind, "end");
+    }
+
     #[test]
     fn stale_override_falls_back_to_detection() {
         let mut o = HashMap::new();

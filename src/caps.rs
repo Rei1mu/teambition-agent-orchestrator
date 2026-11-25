@@ -76,7 +76,8 @@ impl Default for CapsFile {
 ///     （教 agent 怎么给 tba 加通用能力：本地 cap 命令 vs 改 BUILTIN）。
 /// v6：新增 context-cost（已知 sessionId 时查 dsh 上下文组成/token 用量，
 ///     读投影缓存，不打开 UI）。
-const SEED: u32 = 6;
+/// v7：新增 dsh-listener（tba sub 的 DSH serve 监听、bridge、顶部监听 UI 避坑指南）。
+const SEED: u32 = 7;
 
 // ---- 内置正文 ----
 //
@@ -324,6 +325,17 @@ preset 挂载后的审计逻辑：entry 导入失败 → fiber 从未创建 → 
 
 dsh 中\"安装\"与\"启用\"分离（详见 3.3），作者如果不主动写 `dsh.profile.bundles` 或在 README 里给出启用步骤，使用者就会以为插件坏了。
 
+### 2.5 preset scope 取 host 服务要用 ctx.root
+
+preset 里的插件挂在会话子 scope，`ctx.get(\"webServer\")` 在严格模式下可能直接拿到 `undefined`；直接读 `ctx.webServer` 又要求 `inject` 声明，否则报 `cannot get property ... without inject`。结果就是路由静默没注册，HTTP 404，但插件本身照常启动。
+
+需要 host 级服务（`webServer`、`webserver/index-inject` 等）时：
+- 优先用 `ctx.root.webServer` 或 `ctx.root.get(\"webServer\")`；
+- 更稳的做法是把 host 级路由放到 profile bundle（host scope）注册，preset 只通过共享 Map / 事件交换数据；
+- 不要把 serve 监听塞进 `ctx.jobs` 来换计数；这会让 tool-jobs 收到 completion 并唤醒会话。
+
+`webServer.register` 返回 dispose，必须在 `ctx.effect` 的 cleanup 里调用；注册失败要打日志，不要静默降级。
+
 ---
 
 ## 3. 正确做法
@@ -403,6 +415,7 @@ dsh 里「已安装」和「已启用」是两件事：
 
 - [ ] profile `package.json` 的 `dependencies` 中有该包，且 `node_modules` 中可解析
 - [ ] `pnpm-lock.yaml` 已同步（`pnpm install --no-frozen-lockfile`）
+- [ ] host 服务只在 host scope 注册；preset scope 用 `ctx.root`，`ctx.get` 严格模式可能 undefined
 - [ ] linked 插件的 `peerDependencies` 覆盖了全部 `@deepseek-ai/*` import
 - [ ] 插件有 `main`/`exports` 入口
 - [ ] preset 专用插件未加入 `dsh.profile.bundles`（如果确实不需要默认启用）
@@ -433,6 +446,8 @@ dsh 里「已安装」和「已启用」是两件事：
 
 写 dsh 插件时，\"能 import 到核心包\"不是 Node 的事，而是 dsh 解析拦截的事；**声明依赖 + 声明 peerDependencies + 配置启用（bundles）+ 重启** 四件事缺一不可。
 ";
+
+pub const BODY_DSH_LISTENER: &str = "# DSH tba 后台监听避坑指南\n\n## 何时用\n写或改 tba sub 的 DSH serve 监听、bridge、顶部后台监听 UI 前先读。典型场景：给 DSH 加 `serve_start()` 常驻任务、调 `tba sub` 唤醒/静音、改顶部 job-list 或菜单，或者排「监听没起来 / 秒退 / 没法唤醒 / UI 不刷新」这类问题。\n\n## 红线\n1. 架构分层别搞混。真正监听是 `tba.exe sub` 常驻 CLI 进程；`serve_start()` 只是 DSH preset 插件把它注册成 `kind:'serve'`、label `tba sub` 的 job；bridge 是 profile bundle，负责 HTTP wake 和精确静音；顶部 UI 是 bundle client 的半身。不要把这些职责塞进同一个插件或组件里。\n2. 启停监听只用 `serve_start/serve_list/serve_output/serve_kill`。禁止用 `job_*` 或 `ps run_in_background` 启 tba sub，也不许前台等待；普通后台任务才用 `job_*`。`job_output` 不轮询 serve job，唤醒交给 bridge 注入。\n3. shell sandbox 必须显式传。`ctx.shell.execute` 不传 `sandboxPolicy`，会掉到部署默认 `workspace-write`；Windows 受限 token 写不了用户目录里的 `data/sub/*.lock`，报 `os error 5`。要像 `pwsh-lite` 一样传入会话的 `sandboxPolicy`，别把用户目录操作裸跑在默认沙箱里。\n4. 锁竞态别用「先读 .pid 再抢锁」。`tba sub` 原实现存在并发秒退：抢到锁后才写 PID。要改成有界重试抢锁，并识别过期 `.pid`；不要无条件删 `.lock`，也不要为了修监听去停 `tba.exe serve`。\n5. client 加载只认包根 entry。`client.js` 进入 `__DSH_BOOT__` 需要包根 Loader entry：`cordis.patch.yml` 顶层 `name` 是裸包名，且 `package.json` 的 `exports['.']=index.js` 指向 host 空壳。子路径 plugin 行不会触发 client module 扫描；`dsh.client.inject` 只排脚本顺序，不决定 slot 胜负。\n6. 同 id slot 用 priority 覆盖。内置 job-list 是 `priority=0/order=20`，自定义覆盖要 `priority:-1`；只把 `order` 从 21 改小不可靠，别以为后注册就覆盖。\n7. renderer 契约写 `hooks:{jobs:ctx.jobs.state}`。组件收到的是 `useJobs`；写成 `jobsState` 直接读会拿不到状态。\n8. 顶部菜单必须 overlay 到 body。`conversation.session.header.actions` 会 clip/fade；菜单要 `createPortal` 到 `document.body`，用 `fixed` 定位并做 viewport fallback。点击外部关闭时同时判断 trigger 和 portal 菜单，别把自身点击当外部。\n9. 视觉用安装版真实 token。`--dsw-specific-menu` 是半透明，菜单要实色就用 `--dsw-alias-bg-layer-2`；保留状态点和运行时长，不要退化成纯文本。\n10. bridge 通知要精确静音。source.kind 改名不够：owned serve job 的完成通知来自 tool-jobs，只能按可确认的 serve tba sub 精确静音；普通 job completion 必须放行，别把用户任务通知一起吞掉。\n11. 分发要全量。`preset_install.rs` 必须 include + write 所有插件文件（`index.js`、`client.js`、`tba-tool-serve.js`、`identity-shadow.js` 等），否则 GUI 一键安装会丢文件。版本号与版本门要 bump，否则老 AGENTS.md 不刷新。不要把具体小版本号当长期口径写死。\n12. 正文避免本机绝对路径和一次性版本数字：这些坑要能跨设备复用。\n\n## 排查顺序\n1. 先确认监听进程是 `tba.exe sub` 常驻，且由 `serve_start()` 管理的 serve job；普通 job 不算。\n2. 查 `serve_list` 的 `kind/label`、`serve_output` 最近输出，再看 `*.lock` / `.pid` 时序和过期状态。\n3. 看 shell 调用有没有传 `sandboxPolicy`，再核对 bridge 是否只静音确认过的 serve 通知。\n4. 看 client 包根 entry、`exports['.']`、`cordis.patch.yml` 顶层 `name`；再查 slot 的 `priority/order` 和 renderer 的 `hooks.jobs`。\n5. 看菜单是否 `createPortal` 到 body、是否 fixed + viewport fallback、外部点击判断是否覆盖 trigger。\n6. 最后核对 `preset_install.rs` 文件清单和版本门；GUI 一键安装后要逐文件确认。\n\n## 验证清单\n- [ ] `node --check` 过所有安装脚本；factory stub 验证注入和 slot 行为。\n- [ ] `cargo test --offline --lib caps` 与 `cargo build --release --offline` 过（MSVC 环境）。\n- [ ] 部署后核对 `tba.exe` / `tbagui.exe` SHA-256；`tba refresh`、重启 DSH，截图确认顶部两个计数。\n- [ ] `serve_start` 后监听常驻，`serve_list` 可见；临时任务清理完毕，没有残留监听或普通 job。";
 
 pub const BODY_CAP_AUTHOR: &str = "\
 # 给 tba 加通用能力（cap）
@@ -623,9 +638,15 @@ pub const BUILTIN: &[(&str, &str, bool, &str)] = &[
     ),
     (
         "dsh-plugin",
-        "写/改 dsh 插件前先读：避坑指南（peerDependencies / never started / bundles）",
+        "写/改 dsh 插件或后台监听前先读：避坑指南（peerDependencies / never started / bundles / serve）",
         false,
         BODY_DSH_PLUGIN,
+    ),
+    (
+        "dsh-listener",
+        "写/改 tba sub 的 DSH serve 监听、bridge 或顶部后台监听 UI 前先读",
+        false,
+        BODY_DSH_LISTENER,
     ),
     (
         "cap-author",
@@ -917,6 +938,10 @@ mod tests {
             caps.iter().any(|c| c.name == "context-cost"),
             "首次加载就该带 context-cost 上下文查询"
         );
+        assert!(
+            caps.iter().any(|c| c.name == "dsh-listener"),
+            "首次加载就该带 dsh-listener 后台监听避坑指南"
+        );
         assert!(caps.iter().all(|c| c.on && c.builtin));
     }
 
@@ -1122,6 +1147,8 @@ mod tests {
         assert!(BODY_DSH_PLUGIN.contains("peerDependencies"), "崩溃根因关键词");
         assert!(BODY_DSH_PLUGIN.contains("ERR_MODULE_NOT_FOUND"));
         assert!(BODY_DSH_PLUGIN.contains("dsh.profile.bundles"), "启用方式");
+        assert!(BODY_DSH_PLUGIN.contains("ctx.root.webServer"), "preset host 服务取法");
+        assert!(BODY_DSH_PLUGIN.contains("严格模式"), "preset scope 严格模式坑");
         assert!(BODY_DSH_PLUGIN.contains("排查清单"));
     }
 
@@ -1182,6 +1209,58 @@ mod tests {
         assert_eq!(main.body, "我自己写的提交流程", "升级不许覆盖用户正文");
         assert!(!main.on, "升级不许覆盖用户开关");
         assert_eq!(after.seeded, SEED);
+    }
+
+    // 老用户（seeded=6）升级到 v7：dsh-listener 要自动补上，
+    // 且用户改过的正文和开关不能被覆盖。
+    #[test]
+    fn seed_upgrade_v7_adds_dsh_listener_without_touching_user_caps() {
+        let store = tmp("seed-v7");
+        let mut f = load(&store);
+        // 模拟老配置：没有 dsh-listener，seeded=6，用户改过 git-main 的正文和开关。
+        f.caps.retain(|c| c.name != "dsh-listener");
+        f.seeded = 6;
+        for c in f.caps.iter_mut() {
+            if c.name == "git-main" {
+                c.body = "我自己写的提交流程".into();
+                c.on = false;
+            }
+        }
+        save(&store, &f).unwrap();
+
+        let after = load(&store);
+        let c = after
+            .caps
+            .iter()
+            .find(|c| c.name == "dsh-listener")
+            .expect("v6 升级后必须补上 dsh-listener");
+        assert!(c.on && c.builtin, "dsh-listener 应作为内置能力默认启用");
+        assert_eq!(c.body, BODY_DSH_LISTENER, "正文应为模板原文");
+        assert!(c.summary.contains("serve"), "索引说明要点明何时用");
+        assert!(!c.always, "按需读的能力不该常驻");
+
+        let main = after.caps.iter().find(|c| c.name == "git-main").unwrap();
+        assert_eq!(main.body, "我自己写的提交流程", "升级不许覆盖用户正文");
+        assert!(!main.on, "升级不许覆盖用户开关");
+        assert_eq!(after.seeded, SEED);
+    }
+
+    // dsh-listener 正文要内联本次踩坑的全部关键信号。
+    #[test]
+    fn dsh_listener_body_inlines_listener_pitfalls() {
+        for kw in [
+            "__DSH_BOOT__",
+            "sandboxPolicy",
+            "priority:-1",
+            "createPortal",
+            "tba.exe sub",
+            "preset_install.rs",
+        ] {
+            assert!(BODY_DSH_LISTENER.contains(kw), "缺关键词 {kw}");
+        }
+        for section in ["## 何时用", "## 红线", "## 排查顺序", "## 验证清单"] {
+            assert!(BODY_DSH_LISTENER.contains(section), "缺章节 {section}");
+        }
     }
 
     // 编辑同名条目不该产生第二条；开关以传入值为准（GUI 编辑时带原值，不会误开）。

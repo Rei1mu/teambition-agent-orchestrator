@@ -16,7 +16,8 @@ use std::path::{Path, PathBuf};
 #[derive(Clone, Serialize, Deserialize)]
 pub struct Event {
     pub ts: String,
-    pub claim_id: String,
+    // 值只能是 Teambition task_id；不做旧 claim_id/clm- 兼容。
+    pub task_id: String,
     pub source: String,
     pub text: String,
     // 以下三个旧 jsonl 行没有；load 用 serde(default) 兼容。
@@ -42,10 +43,10 @@ pub fn path(root: &Path) -> PathBuf {
     root.join("events.jsonl")
 }
 
-pub fn append(root: &Path, claim_id: &str, source: &str, text: &str, action: &str) {
+pub fn append(root: &Path, task_id: &str, source: &str, text: &str, action: &str) {
     let e = Event {
         ts: chrono::Local::now().to_rfc3339(),
-        claim_id: claim_id.to_string(),
+        task_id: task_id.to_string(),
         source: source.to_string(),
         text: text.to_string(),
         action: action.to_string(),
@@ -76,11 +77,11 @@ pub fn load(root: &Path) -> Vec<Event> {
         .collect()
 }
 
-/// 最近 n 条。claim_id 给了就只筛这个任务。
-pub fn recent(root: &Path, n: usize, claim_id: Option<&str>) -> Vec<Event> {
+/// 最近 n 条。task_id 给了就只筛这个任务。
+pub fn recent(root: &Path, n: usize, task_id: Option<&str>) -> Vec<Event> {
     let mut v: Vec<Event> = load(root)
         .into_iter()
-        .filter(|e| claim_id.map_or(true, |c| e.claim_id == c))
+        .filter(|e| task_id.map_or(true, |c| e.task_id == c))
         .collect();
     let start = v.len().saturating_sub(n.max(1));
     v.drain(..start);
@@ -114,12 +115,12 @@ mod tests {
         let only_a = recent(&dir, 10, Some("clm-a"));
         assert_eq!(only_a.len(), 1);
         assert_eq!(only_a[0].text, text);
-        assert_eq!(only_a[0].claim_id, "clm-a");
+        assert_eq!(only_a[0].task_id, "clm-a");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
-    fn recent_filters_by_claim_and_caps_count() {
+    fn recent_filters_by_task_and_caps_count() {
         let dir = tmp("filter");
         for i in 0..5 {
             append(&dir, "clm-a", "mail", &format!("a{i}"), "free");
@@ -139,15 +140,24 @@ mod tests {
         let dir = tmp("legacy");
         std::fs::write(
             path(&dir),
-            r#"{"ts":"2026-01-01T00:00:00+08:00","claim_id":"clm-old","source":"mail","text":"离线模式"}"#,
+            r#"{"ts":"2026-01-01T00:00:00+08:00","task_id":"t-old","source":"mail","text":"离线模式"}"#,
         )
         .unwrap();
         let all = load(&dir);
         assert_eq!(all.len(), 1);
         assert_eq!(all[0].text, "离线模式");
+        assert_eq!(all[0].task_id, "t-old");
         assert_eq!(all[0].action, "");
         assert_eq!(all[0].len, 0);
         assert!(!all[0].handled);
+
+        // 旧 claim_id 行没有兼容别名，直接忽略。
+        std::fs::write(
+            path(&dir),
+            r#"{"ts":"2026-01-01T00:00:00+08:00","claim_id":"clm-old","source":"mail","text":"旧行"}"#,
+        )
+        .unwrap();
+        assert!(load(&dir).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

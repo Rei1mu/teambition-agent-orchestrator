@@ -9,6 +9,7 @@
 // 不引第三方邮件库：协议本身够简单，自己写能少一堆依赖和编译时间。
 // 只支持最主流的两种发信口：465（隐式 TLS）和 587/25（STARTTLS）。
 use crate::config::Config;
+use crate::store::Store;
 use native_tls::TlsConnector;
 use std::collections::HashSet;
 use std::io::{BufRead, BufReader, Read, Write};
@@ -435,8 +436,10 @@ const MAX_FETCH_PER_POLL: usize = 40;
 // ---- 提问水位：只抓「发完提问信之后新到的」未读信 ----
 //
 // IMAP UID 单调递增，新邮件的 UID 一定 >= SELECT 返回的 UIDNEXT。ask 时把这个值
-// 记到 data/mail/<claim_id>.uid；常驻监听每轮 `UID SEARCH UNSEEN` 后**在本地**
-// 过滤掉低于水位的 UID，再 FETCH 正文。信箱里堆的 70 多封历史未读广告一次都不下。
+// 记到 data/task-state.json（键是 task_id，值是 uid/uidvalidity）；旧
+// data/mail/<id>.uid 只读兼容，不再新写。常驻监听每轮 `UID SEARCH UNSEEN` 后
+// **在本地**过滤掉低于水位的 UID，再 FETCH 正文。信箱里堆的 70 多封历史未读广告
+// 一次都不下。
 //
 // 为什么不在服务端写 `UID SEARCH UNSEEN <n>:*`：实测 QQ 邮箱不认这个 UID 范围，
 // 传 19564:* 照样把 15974 开头的老未读全吐回来。SEARCH 只回一行数字、很便宜，
@@ -447,20 +450,61 @@ pub struct Watermark {
     pub uidnext: u64,
 }
 
-fn watermark_path(root: &Path, claim_id: &str) -> PathBuf {
-    root.join("mail").join(format!("{claim_id}.uid"))
+// 旧版每任务一个水位文件：只读兼容，不再写。
+fn legacy_watermark_path(root: &Path, task_id: &str) -> PathBuf {
+    root.join("mail").join(format!("{task_id}.uid"))
 }
 
-pub fn save_watermark(root: &Path, claim_id: &str, wm: &Watermark) {
-    let p = watermark_path(root, claim_id);
-    if let Some(d) = p.parent() {
-        let _ = std::fs::create_dir_all(d);
+// 老数据可能没有 UIDVALIDITY（写成 "-"）；0 视为「未知」，与任何本轮值兼容。
+fn validity_number(s: &str) -> u32 {
+    s.parse::<u32>().unwrap_or(0)
+}
+
+fn validity_text(v: u32) -> String {
+    if v == 0 {
+        "-".to_string()
+    } else {
+        v.to_string()
     }
-    let _ = std::fs::write(p, format!("{}\n{}\n", wm.uidvalidity, wm.uidnext));
 }
 
-pub fn load_watermark(root: &Path, claim_id: &str) -> Option<Watermark> {
-    let s = std::fs::read_to_string(watermark_path(root, claim_id)).ok()?;
+fn validity_matches(saved: &str, current: &str) -> bool {
+    if saved == "-" {
+        return true;
+    }
+    match (saved.parse::<u32>(), current.parse::<u32>()) {
+        (Ok(a), Ok(b)) => a == b,
+        _ => saved == current,
+    }
+}
+
+// 写水位：键是 task_id，落到 data/task-state.json 的 uid/uidvalidity。
+pub fn save_watermark(root: &Path, task_id: &str, wm: &Watermark) {
+    let store = Store {
+        root: root.to_path_buf(),
+    };
+    if let Err(e) = store.update_task_state(task_id, |s| {
+        s.uid = wm.uidnext;
+        s.uidvalidity = validity_number(&wm.uidvalidity);
+    }) {
+        eprintln!("⚠ 保存邮件水位失败（task_id={task_id}）: {e}");
+    }
+}
+
+pub fn load_watermark(root: &Path, task_id: &str) -> Option<Watermark> {
+    let store = Store {
+        root: root.to_path_buf(),
+    };
+    if let Some(s) = store.task_state(task_id) {
+        if s.uid > 0 {
+            return Some(Watermark {
+                uidvalidity: validity_text(s.uidvalidity),
+                uidnext: s.uid,
+            });
+        }
+    }
+    // 旧文件一次性读取兼容：mail/<task_id>.uid 两行（UIDVALIDITY / UIDNEXT）。
+    let s = std::fs::read_to_string(legacy_watermark_path(root, task_id)).ok()?;
     let mut lines = s.lines();
     let uidvalidity = lines.next()?.trim().to_string();
     let uidnext = lines.next()?.trim().parse::<u64>().ok()?;
@@ -526,7 +570,7 @@ impl MailScan {
         if self
             .uidvalidity
             .as_deref()
-            .is_some_and(|v| v != validity)
+            .is_some_and(|v| !validity_matches(v, validity))
         {
             // 邮箱被重建、UID 从头编号：旧水位会把新信全过滤掉，必须作废。
             self.watermark = None;
@@ -534,7 +578,7 @@ impl MailScan {
         }
         self.uidvalidity = Some(validity.to_string());
         match self.watermark.as_ref() {
-            Some(w) if w.uidvalidity == validity || w.uidvalidity == "-" => w.uidnext,
+            Some(w) if validity_matches(&w.uidvalidity, validity) => w.uidnext,
             _ => 0,
         }
     }
@@ -688,7 +732,7 @@ impl ImapSession {
     }
 
     /// 聚合器用：一轮取回所有新信的 (主题, 原始正文, uid)，不过滤 marker。
-    /// 由调用方按各 claim 的 `[TB <claim_id>]` 分发。
+    /// 由调用方按各任务的 `[TB <task_id>]` 分发（历史 clm-... 只读兼容）。
     pub fn poll_all(&mut self) -> Result<Vec<(String, String, String)>, String> {
         if self.s.is_none() {
             self.open()?;
@@ -850,7 +894,7 @@ fn imap_fetch(s: &mut BufReader<Box<dyn Stream>>, tag: &str, uid: &str) -> Resul
 // 按显示宽度折行 / 重新编码成多段 RFC2047，插进空格甚至换行，实测 QQ 邮箱把
 // `[TB clm-18e572b5cd938980-0]` 变成 `[TB clm-18e572b5cd938 980-0]`、
 // 「需要你回复：发邮件…」变成「需要你回复：发 邮件…」。
-// fetch_replies 用完整 claim_id 做精确 contains，一断就永远匹配不上，
+// fetch_replies 用完整 task_id 做精确 contains，一断就永远匹配不上，
 // 邮件回复全被静默丢在 INBOX，wait 只能等 Teambition 评论 —— 表现就是
 // 「后台任务没监听到邮件，也没有重新唤起」。
 pub fn marker_hit(text: &str, marker: &str) -> bool {
@@ -896,7 +940,7 @@ pub fn parse_message(raw: &str) -> (String, String) {
     } else {
         // 纯文本 part 也会混进 HTML 实体：实测 QQ 邮箱回复里出现
         // 「会话 &nbsp; &nbsp;回复消息」。只还原实体、不剥标签——
-        // 正文里的 <claim_id>、代码块是内容，不能当 HTML 吃掉。
+        // 正文里的 <task_id>、代码块是内容，不能当 HTML 吃掉。
         decode_entities(&text)
     };
     (subject, text)
@@ -1302,7 +1346,7 @@ mod tests {
                    Content-Type: multipart/alternative; boundary=\"BND\"\r\n\r\n\
                    --BND\r\n\
                    Content-Type: text/plain; charset=UTF-8\r\n\r\n\
-                   如果后台能唤起会话&nbsp; &nbsp;回复消息？详见 <claim_id>\r\n\
+                   如果后台能唤起会话&nbsp; &nbsp;回复消息？详见 <task_id>\r\n\
                    --BND\r\n\
                    Content-Type: text/html; charset=UTF-8\r\n\r\n\
                    <p>HTML 回复</p>\r\n\
@@ -1313,7 +1357,7 @@ mod tests {
             text.contains("如果后台能唤起会话") && text.contains("回复消息？详见"),
             "原话不能丢: {text}"
         );
-        assert!(text.contains("<claim_id>"), "纯文本里的尖括号是内容，不能当标签吃掉: {text}");
+        assert!(text.contains("<task_id>"), "纯文本里的尖括号是内容，不能当标签吃掉: {text}");
     }
 
     #[test]
@@ -1394,22 +1438,52 @@ mod tests {
     }
 
     #[test]
-    fn watermark_roundtrips_through_file() {
+    fn watermark_roundtrips_through_task_state() {
         let dir = std::env::temp_dir().join(format!("tba-wm-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         save_watermark(
             &dir,
-            "clm-test",
+            "task-123",
             &Watermark {
                 uidvalidity: "1763356823".into(),
                 uidnext: 19570,
             },
         );
-        let wm = load_watermark(&dir, "clm-test").expect("水位要能读回来");
+        let wm = load_watermark(&dir, "task-123").expect("水位要能读回来");
         assert_eq!(wm.uidvalidity, "1763356823");
         assert_eq!(wm.uidnext, 19570);
-        assert!(load_watermark(&dir, "clm-other").is_none());
+        assert!(load_watermark(&dir, "task-other").is_none());
+        assert!(dir.join("task-state.json").is_file());
+        assert!(
+            !dir.join("mail").join("task-123.uid").exists(),
+            "不再新写旧文件"
+        );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn legacy_uid_file_is_read_without_rewriting() {
+        let dir = std::env::temp_dir().join(format!("tba-wm-legacy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("mail")).unwrap();
+        std::fs::write(dir.join("mail").join("task-old.uid"), "1763356823\n19570\n")
+            .unwrap();
+        let wm = load_watermark(&dir, "task-old").expect("旧水位要能读一次");
+        assert_eq!(wm.uidvalidity, "1763356823");
+        assert_eq!(wm.uidnext, 19570);
+        assert!(
+            !dir.join("task-state.json").exists(),
+            "兼容读取不该触发迁移写入"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn validity_matches_unknown_and_rejects_mailbox_rebuild() {
+        assert!(validity_matches("-", "1763356823"));
+        assert!(validity_matches("1763356823", "1763356823"));
+        assert!(!validity_matches("1763356823", "1763356824"));
+        assert!(!validity_matches("old", "new"));
     }
 
     #[test]

@@ -2,9 +2,12 @@ use crate::config::Config;
 use crate::store::Store;
 use crate::tools::ToolInfo;
 use serde_json::{json, Value};
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 // Teambition 业务 MCP 客户端。Streamable HTTP + JSON-RPC。
+#[derive(Clone)]
 pub struct Tb {
     pub cfg: Config,
     pub store: Store,
@@ -39,6 +42,26 @@ pub fn parse_sse_json(text: &str) -> Option<Value> {
     serde_json::from_str::<Value>(data.trim()).ok()
 }
 
+// 进程内按数据目录复用已初始化的 MCP 客户端。CLI 是短命令，但一条命令里
+// 多个 helper 各自 Ctx::new 会重复 initialize / notifications/initialized /
+// tools/list；这些握手对同一份配置没有意义，且每轮都要等远端往返。
+static TB_POOL: OnceLock<Mutex<HashMap<std::path::PathBuf, Tb>>> = OnceLock::new();
+
+pub fn shared(store: &Store, refresh: bool) -> Result<Tb, String> {
+    let pool = TB_POOL.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = pool.lock().unwrap_or_else(|e| e.into_inner());
+    if refresh {
+        guard.remove(&store.root);
+    }
+    if let Some(tb) = guard.get(&store.root) {
+        return Ok(tb.clone());
+    }
+    let mut tb = Tb::new(store.clone())?;
+    tb.discover(refresh)?;
+    guard.insert(store.root.clone(), tb.clone());
+    Ok(tb)
+}
+
 impl Tb {
     pub fn new(store: Store) -> Result<Tb, String> {
         let cfg = store.load_config();
@@ -63,6 +86,8 @@ impl Tb {
     }
 
     fn rpc(&mut self, method: &str, params: Value) -> Result<Value, String> {
+        let trace = std::env::var_os("TBA_RPC_TRACE").is_some();
+        let started = std::time::Instant::now();
         let id = self.next_id;
         self.next_id += 1;
         let body = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
@@ -85,6 +110,7 @@ impl Tb {
             }
         }
         let text = resp.text().map_err(|e| format!("读取响应失败: {e}"))?;
+        if trace { eprintln!("[rpc] {method} {}ms", started.elapsed().as_millis()); }
         if !status.is_success() {
             let cut = &text[..text.len().min(300)];
             return Err(format!("HTTP {}: {}", status.as_u16(), cut));
@@ -101,6 +127,8 @@ impl Tb {
     fn notify(&self, method: &str) {
         let body = json!({"jsonrpc":"2.0","method":method,"params":{}});
         let token = self.cfg.access_token.clone().unwrap_or_default();
+        let trace = std::env::var_os("TBA_RPC_TRACE").is_some();
+        let started = std::time::Instant::now();
         let _ = self
             .http
             .post(&self.cfg.mcp_url)
@@ -109,6 +137,7 @@ impl Tb {
             .header("Content-Type", "application/json")
             .json(&body)
             .send();
+        if trace { eprintln!("[notify] {method} {}ms", started.elapsed().as_millis()); }
     }
 
     pub fn connect(&mut self) -> Result<(), String> {

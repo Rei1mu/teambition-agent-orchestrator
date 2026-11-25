@@ -72,11 +72,13 @@ pub const MEMORY_SECTION_LIMIT: usize = 50;
 pub const MEMORY_HARD_LIMIT_CHARS: usize = 8000;
 pub const MEMORY_SOFT_LIMIT_CHARS: usize = 6000;
 
-// 五个固定看板列（任务列表 / task list）。按「列名」引用：列名对不上就跳过移列
+// 六个固定看板列（任务列表 / task list）。按「列名」引用：列名对不上就跳过移列
 // （只改状态），不阻断流程。
-// 语义：未完成=队列(没人接) / 进行中=agent 正在干 / 待回复=球在用户那 / 已解决 / 已完成。
+// 语义：未完成=队列(没人接) / 进行中=agent 正在干 / 待回复=球在用户那 / 已解决 / 已完成；
+// 第六列「记忆」只放 mem/skill 用途任务，不参与工作流生命周期。
 //
-// 列名直接用中文，和 5 个工作流状态名一一对应（看板上一眼能对上，不用记编号）。
+// 列名直接用中文，前五列和 5 个工作流状态名一一对应（看板上一眼能对上，不用记编号），
+// 第六列是「记忆」（不是工作流阶段，别挂到 ALL_STAGES 里）。
 // 2026-11 复查：新版 MCP 有 `task-list-create` / `task-list-update-name` /
 // `task-list-order-update`，`ops::ensure_tasklists()` 会自动补齐缺的中文列，
 // 并把老项目里的数字列 1~5 直接改名；老服务端补不动时才降级成项目链接 + 网页手动补列引导。
@@ -85,14 +87,17 @@ pub const DEFAULT_TASKLIST_CLAIM: &str = STAGE_DOING;
 pub const DEFAULT_TASKLIST_WAIT: &str = STAGE_WAIT;
 pub const DEFAULT_TASKLIST_DONE: &str = STAGE_DONE;
 pub const DEFAULT_TASKLIST_CLOSED: &str = STAGE_CLOSED;
+// 记忆列（mem/skill 任务落点）。不是工作流阶段，所以单独放在 TASKLIST_WANT 末尾。
+pub const DEFAULT_TASKLIST_MEMORY: &str = "记忆";
 
-// 期望的 5 个中文列名（顺序即语义，跟上面五个 DEFAULT_ 对齐）。
-pub const TASKLIST_WANT: [&str; 5] = [
+// 期望的 6 个中文列名（顺序即语义，跟上面六个 DEFAULT_ 对齐）。
+pub const TASKLIST_WANT: [&str; 6] = [
     DEFAULT_TASKLIST_QUEUE,
     DEFAULT_TASKLIST_CLAIM,
     DEFAULT_TASKLIST_WAIT,
     DEFAULT_TASKLIST_DONE,
     DEFAULT_TASKLIST_CLOSED,
+    DEFAULT_TASKLIST_MEMORY,
 ];
 
 // 老数字列名 -> 现在的中文列名。给本地 config 迁移和云端改名共用。
@@ -104,7 +109,7 @@ pub const TASKLIST_LEGACY: [(&str, &str); 5] = [
     ("5", DEFAULT_TASKLIST_CLOSED),
 ];
 
-/// 项目现有列名是否覆盖了 5 个中文列。顺序不强制，只要有这 5 个名字即可。
+/// 项目现有列名是否覆盖了 6 个中文列。顺序不强制，只要有这 6 个名字即可。
 /// `ensure_tasklists()` 用它判断这次要不要补列。
 pub fn tasklists_ready(names: &[&str]) -> bool {
     TASKLIST_WANT.iter().all(|w| names.contains(w))
@@ -207,6 +212,9 @@ pub struct Config {
     pub tasklist_done: String,
     #[serde(default = "default_tasklist_closed")]
     pub tasklist_closed: String,
+    // 记忆列：mem/skill 任务写完后挪到这里。老 config.toml 缺这个字段时由 serde default 补上。
+    #[serde(default = "default_tasklist_memory")]
+    pub tasklist_memory: String,
 
     // ---- 文案里的工具路径 ----
     //
@@ -230,6 +238,31 @@ pub struct Config {
     // 挑错版本会出稀奇古怪的问题，指定一次最稳。环境变量 TBA_GIT 仍可临时覆盖。
     #[serde(default)]
     pub git_path: String,
+
+    // ---- mortis 启动脚本路径（legacy，保留兼容，现已不用）----
+    #[serde(default)]
+    pub mortis_script: String,
+
+    // ---- koishi-mortis 仓库根目录 ----
+    //
+    // `tba mortis` 起 bridge / tba sub 的 cwd，也是脚本/日志目录。
+    // 环境变量 TBA_MORTIS_REPO 优先；这里留空且环境变量也空则报错。
+    #[serde(default)]
+    pub mortis_repo: String,
+
+    // ---- node.exe 路径（可选）----
+    //
+    // 留空 = 自动探测（Program Files 优先，PATH 兜底）。
+    // 环境变量 TBA_MORTIS_NODE 优先于这里。
+    #[serde(default)]
+    pub mortis_node: String,
+
+    // ---- agent-map 建议新会话用的模型价格指标（短 key）----
+    //
+    // 只存短 key（hy4flash / dsflash / ...），不写完整模型名。
+    // 空值或无效值都按 hy4flash 处理。
+    #[serde(default)]
+    pub advice_model: String,
 
 
     // 会话心跳阈值（秒）。running 超时未续命 -> 判定会话断开 -> 回滚到 未完成+列1。
@@ -281,16 +314,6 @@ pub struct Config {
     #[serde(default = "default_mail_poll")]
     pub mail_poll_secs: u64,
 
-    // ---- 离线模式 ----
-    //
-    // 不开 Teambition 也能用：项目列表、项目能力（skill）、开工文案全部走本地缓存，
-    // 通用能力（data/caps.toml）本来就是本地的，照旧。
-    // 需要云端才成立的操作（领任务、done、ask/wait、刷新项目）在离线时直接说明不可用。
-    //
-    // 为什么要有：项目可能在内网/断网环境，或者不想把项目结构同步到云端；
-    // 但「生成一份开工文案给 agent」这件事本身不需要云端。
-    #[serde(default)]
-    pub offline: bool,
 }
 
 // 默认值。字段一多就不能靠 derive：每个字段的默认值不一样，
@@ -311,9 +334,14 @@ impl Default for Config {
             tasklist_wait: default_tasklist_wait(),
             tasklist_done: default_tasklist_done(),
             tasklist_closed: default_tasklist_closed(),
+            tasklist_memory: default_tasklist_memory(),
             tool_path: String::new(),
             but_path: String::new(),
             git_path: String::new(),
+            mortis_script: String::new(),
+            mortis_repo: String::new(),
+            mortis_node: String::new(),
+            advice_model: String::new(),
             heartbeat_timeout_secs: default_heartbeat_timeout(),
             smtp_host: String::new(),
             smtp_port: default_smtp_port(),
@@ -328,7 +356,6 @@ impl Default for Config {
             wait_timeout_secs: default_wait_timeout(),
             wait_interval_secs: default_wait_interval(),
             mail_poll_secs: default_mail_poll(),
-            offline: false,
         }
     }
 }
@@ -345,6 +372,8 @@ impl Config {
         upgrade_tasklist_name(&mut cfg.tasklist_wait);
         upgrade_tasklist_name(&mut cfg.tasklist_done);
         upgrade_tasklist_name(&mut cfg.tasklist_closed);
+        // 老配置没有记忆列字段：serde default 已填「记忆」，这里保持调用形状一致即可。
+        upgrade_tasklist_name(&mut cfg.tasklist_memory);
         cfg
     }
 
@@ -356,24 +385,6 @@ impl Config {
     pub fn token(&self) -> Option<&str> {
         self.access_token.as_deref().filter(|t| !t.is_empty())
     }
-
-    /// 这次运行是不是离线模式。
-    ///
-    /// 环境变量优先（`TBA_OFFLINE=1` 强开、`=0` 强关），没设就看 config.toml——
-    /// 这样脚本/排查能临时切换，不用改配置文件。
-    pub fn offline(&self) -> bool {
-        match std::env::var("TBA_OFFLINE")
-            .ok()
-            .map(|s| s.trim().to_ascii_lowercase())
-            .as_deref()
-        {
-            Some("1") | Some("true") | Some("on") | Some("yes") => true,
-            Some("0") | Some("false") | Some("off") | Some("no") => false,
-            _ => self.offline,
-        }
-    }
-    
-
 }
 
 // 本地 skill 开关。project_id -> (skill 名 -> 开关)。只存本地。
@@ -415,6 +426,9 @@ fn default_tasklist_done() -> String {
 fn default_tasklist_closed() -> String {
     DEFAULT_TASKLIST_CLOSED.to_string()
 }
+fn default_tasklist_memory() -> String {
+    DEFAULT_TASKLIST_MEMORY.to_string()
+}
 fn default_heartbeat_timeout() -> u64 {
     DEFAULT_HEARTBEAT_TIMEOUT_SECS
 }
@@ -445,37 +459,33 @@ mod tests {
 
     #[test]
     fn tasklists_ready_accepts_stage_names() {
-        assert!(tasklists_ready(&["未完成", "进行中", "待回复", "已解决", "已完成"]));
+        assert!(tasklists_ready(&["未完成", "进行中", "待回复", "已解决", "已完成", "记忆"]));
     }
 
     #[test]
     fn tasklists_ready_tolerates_extra_and_order() {
-        // 顺序不强制、允许多余列：只要有这 5 个中文列即可。
-        assert!(tasklists_ready(&["已完成", "已解决", "待回复", "进行中", "未完成", "归档"]));
+        // 顺序不强制、允许多余列：只要有这 6 个中文列即可。
+        assert!(tasklists_ready(&["已完成", "已解决", "待回复", "进行中", "未完成", "归档", "记忆"]));
     }
 
     #[test]
     fn tasklists_ready_rejects_missing_column() {
-        // 旧项目只有 4 列，缺「已完成」→ 不齐，引导补列。
-        assert!(!tasklists_ready(&["未完成", "进行中", "待回复", "已解决"]));
+        // 旧项目缺「记忆」列 → 不齐，引导补列。
+        assert!(!tasklists_ready(&["未完成", "进行中", "待回复", "已解决", "已完成"]));
+        // 旧项目缺「已完成」也不齐。
+        assert!(!tasklists_ready(&["未完成", "进行中", "待回复", "已解决", "记忆"]));
     }
 
     #[test]
     fn tasklists_ready_rejects_legacy_numbers() {
         // 老数字列不算齐：ensure_tasklists 会把它们改成中文名。
-        assert!(!tasklists_ready(&["1", "2", "3", "4", "5"]));
+        assert!(!tasklists_ready(&["1", "2", "3", "4", "5", "6"]));
     }
 
-    // 离线开关要能落盘、读回来。默认在线（不能把老配置读成离线，
-    // 那会让人以为「tba 突然不干活了」）。
+    // 老 config.toml 没有 tasklist_memory 时仍能读，且默认成「记忆」。
     #[test]
-    fn offline_flag_roundtrips_in_toml() {
-        let mut c = Config::default();
-        assert!(!c.offline, "默认必须是在线");
-        c.offline = true;
-        let s = toml::to_string_pretty(&c).unwrap();
-        assert!(s.contains("offline = true"), "{s}");
-        let back: Config = toml::from_str(&s).unwrap();
-        assert!(back.offline, "写进去要能读回来");
+    fn legacy_config_gets_tasklist_memory_default() {
+        let old = toml::from_str::<Config>("").unwrap();
+        assert_eq!(old.tasklist_memory, "记忆");
     }
 }

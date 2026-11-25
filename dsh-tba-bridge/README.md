@@ -36,6 +36,17 @@ git clone https://github.com/Rei1mu/dsh-tba-bridge.git
 
 `cordis.patch.yml` 会挂载 `dsh-tba-bridge` 插件；运行期不产生配置参数。`catalog/dsh-plugin.json` 是插件目录元数据。
 
+## 子代理最终答复自动回写（a19）
+
+子代理只干活、给最终答复：英文 ≤119 字符、只写结论、不调 `send_message`，也不调 `tba ask --done --text` / `tba lead report`。需要用户拍板仍可 `tba ask <aN> -q "问题"`。
+
+1. `POST /tba-bridge/dispatch` 激活/复用 aN 时，记录 child session / aN → task_id。
+2. `session/event`：子代理 `assistant/message` 留最后一条文本；`turn/end(completed)` 触发回写。
+3. 文本折叠空白、截到 119 字符，spawn `tba ask <task_id> --done --text "<answer>"`（`detached`、`windowsHide`、`unref`），写备注 + 状态；重复 `turn/end` 不重复写。
+4. lead 直接用最终答复，不再用 status/report 命令取结论；`tba lead report` 保留。
+
+单测：`node --test index.test.js`（假 spawn 验证回写、截断、幂等）。
+
 ## 抽风循环截断
 
 子代理（`session.header.origin === 'subagent'`，`delegationDepth > 0` 兜底）卡在同一个工具调用上反复重试，就是「抽风」。插件在 `tools/post-execute` 上数重复，攒够了直接 `agent.cancel()` 截断。
@@ -82,6 +93,7 @@ git clone https://github.com/Rei1mu/dsh-tba-bridge.git
 
 ```
 node --check index.js
+node --test index.test.js
 ```
 
 启动后插件会在 `wakes/` 目录写 `_bridge-status.json`，记录启动、扫描、注入等诊断阶段。

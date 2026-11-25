@@ -3,4 +3,7 @@
 - insert:
     - id: dsh-tba-bridge
       name: 'dsh-tba-bridge'
+      # 与 tba preset 的 compaction group 共用命名 realm，ctx.get('compaction') 才能解析 isolate 内的引擎。
+      isolate:
+        compaction: 'tba-compaction'
       config: {}

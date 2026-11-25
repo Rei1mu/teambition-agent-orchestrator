@@ -284,7 +284,7 @@ tba raw teambition.project.sfc-field-upsert --args '{"projectId":"<项目ID>","s
 | 干活 | `tba note <claim> --file <md>` · `tba beat <claim>` · `tba skill <名字> --project <id>` | 写本次处理内容 / 续命 / 读 skill |
 | 交回 | `tba ask <claim> --done` · `tba ask <claim> -q "..."` | 转「待回复」+ 发信 + 挂后台常驻监听 |
 | 继续 | `tba reply <claim>` · `tba wait <claim>` · `tba events` | 会话窗直回先 reply / 单独常驻监听 / 看落盘回复 |
-| 查看 | `tba status` · `tba inbox` · `tba show <链接>` · `tba doctor` | 台账 / 待回复 / 单任务 / 自检 |
+| 查看 | `tba inbox` · `tba show <链接>` · `tba doctor` | 待回复 / 单任务 / 自检 |
 | 邮件 | `tba mail status` · `tba mail test` · `tba mail check` · `tba mail resend <claim>` | 配置 / 发测试信 / 收一次 / 重发通知 |
 | 收尾 | `tba done <claim>` · `tba close <claim>` · `tba release <claim> --reason "..."` | 已解决 / 作废 / 退回队列（**仅用户授权后**） |
 | 发版 | `tba publish --tag v0.2.32 --watch` | 打 tag → 推 → 等 CI → 列产物 |

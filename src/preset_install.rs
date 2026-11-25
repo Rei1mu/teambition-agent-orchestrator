@@ -1,6 +1,6 @@
 // 一键安装 tba / chat DSH 预设。
 //
-// 预设源码在编译期嵌进 exe（4 个文件），运行时写到 tba data 的同级 presets/，
+// 预设与插件源码在编译期嵌进 exe，运行时写到 tba data 的同级 presets/，
 // 再用 DSH 自带 node + pnpm 把 link:<dir> 加进运行中 profile 的 package.json。
 // 不写死 D:\dsh：node / pnpm / profile 全从运行中的 DSH 主进程命令行解析。
 
@@ -10,6 +10,9 @@ use std::process::Command;
 
 const TBA_PACKAGE: &str = include_str!("../dsh-tba-preset/package.json");
 const TBA_PATCH: &str = include_str!("../dsh-tba-preset/cordis.patch.yml");
+const TBA_INDEX: &str = include_str!("../dsh-tba-preset/index.js");
+const TBA_CLIENT: &str = include_str!("../dsh-tba-preset/client.js");
+const TBA_SERVE_JS: &str = include_str!("../dsh-tba-preset/tba-tool-serve.js");
 const TBA_SHADOW: &str = include_str!("../dsh-tba-preset/identity-shadow.js");
 const CHAT_PACKAGE: &str = include_str!("../dsh-chat-preset/package.json");
 const CHAT_PATCH: &str = include_str!("../dsh-chat-preset/cordis.patch.yml");
@@ -146,6 +149,10 @@ fn write_bundle_files(dir: &Path, files: &[(&str, &str)]) -> Result<(), String> 
             .map_err(|e| format!("无法写入 {}: {e}", path.display()))?;
     }
     Ok(())
+}
+
+fn content_differs(path: &Path, content: &str) -> bool {
+    !matches!(std::fs::read_to_string(path).as_deref(), Ok(s) if s == content)
 }
 
 /// 写一份预设 bundle 的 2 个基础文件。
@@ -496,13 +503,18 @@ pub fn install_presets() -> Result<String, String> {
     );
     // 版本相同也可能 link 还指向旧的 ~/.dsh/dsh-tba-bridge；强制以 tba 内嵌源为准。
     let bridge_relink = !dep_points_to(&profile, BRIDGE_DEP, &bridge_dir);
+    // 同版本 + 同 link 也可能因手工改过落盘文件而过期；按内嵌内容决定是否覆盖。
+    let bridge_source_stale = content_differs(&bridge_dir.join("package.json"), BRIDGE_PACKAGE)
+        || content_differs(&bridge_dir.join("cordis.patch.yml"), BRIDGE_PATCH)
+        || content_differs(&bridge_dir.join("index.js"), BRIDGE_JS);
 
     let all_skipped = decisions
         .iter()
         .all(|(_, _, _, _, a)| matches!(a, Action::SkipLatest(_)))
         && matches!(plugin_action, Action::SkipLatest(_))
         && matches!(bridge_action, Action::SkipLatest(_))
-        && !bridge_relink;
+        && !bridge_relink
+        && !bridge_source_stale;
     if all_skipped {
         let versions: Vec<String> = decisions
             .iter()
@@ -533,6 +545,9 @@ pub fn install_presets() -> Result<String, String> {
             write_bundle_files(dir, &[
                 ("package.json", package),
                 ("cordis.patch.yml", patch),
+                ("index.js", TBA_INDEX),
+                ("client.js", TBA_CLIENT),
+                ("tba-tool-serve.js", TBA_SERVE_JS),
                 ("identity-shadow.js", TBA_SHADOW),
             ])?;
         } else {
@@ -558,12 +573,12 @@ pub fn install_presets() -> Result<String, String> {
             .map_err(|e| format!("写入 {} 失败: {e}", package_json_path.display()))?;
     }
 
-    // 插件：版本变化 / 缺登记 / link 指向旧源时，把内嵌文件写到落盘目录，再走 install_local_plugin。
-    for (dir, package, patch, js, dep, action, force_relink) in [
-        (&pwsh_lite_dir, PWSH_LITE_PACKAGE, PWSH_LITE_PATCH, PWSH_LITE_JS, PWSH_LITE_DEP, &plugin_action, false),
-        (&bridge_dir, BRIDGE_PACKAGE, BRIDGE_PATCH, BRIDGE_JS, BRIDGE_DEP, &bridge_action, bridge_relink),
+    // 插件：版本变化 / 缺登记 / link 指向旧源 / 内容与内嵌源不同，都把内嵌文件写到落盘目录。
+    for (dir, package, patch, js, dep, action, force_relink, source_stale) in [
+        (&pwsh_lite_dir, PWSH_LITE_PACKAGE, PWSH_LITE_PATCH, PWSH_LITE_JS, PWSH_LITE_DEP, &plugin_action, false, false),
+        (&bridge_dir, BRIDGE_PACKAGE, BRIDGE_PATCH, BRIDGE_JS, BRIDGE_DEP, &bridge_action, bridge_relink, bridge_source_stale),
     ] {
-        if matches!(action, Action::SkipLatest(_)) && !force_relink {
+        if matches!(action, Action::SkipLatest(_)) && !force_relink && !source_stale {
             continue;
         }
         write_plugin_source(dir, package, patch, js)?;
@@ -574,7 +589,9 @@ pub fn install_presets() -> Result<String, String> {
         install_local_plugin(dir, dep)?;
     }
 
-    let bridge_display = if bridge_relink && matches!(bridge_action, Action::SkipLatest(_)) {
+    let bridge_display = if (bridge_relink || bridge_source_stale)
+        && matches!(bridge_action, Action::SkipLatest(_))
+    {
         Action::RegisterOnly(bridge_embedded_version.clone())
     } else {
         bridge_action
@@ -598,6 +615,20 @@ mod tests {
     use super::*;
 
     const SAMPLE: &str = r#""D:\dsh\DeepSeek Harness.exe" --expose-internals D:\dsh\resources\app.asar\dsh\node_modules\@deepseek-ai\dsh-desktop-host\lib\index.js D:\dsh\resources\app.asar\dsh C:\Users\user\.dsh\profiles\desktop D:\dsh\resources\runtime\primary-runtime D:\dsh\resources\runtime\primary-runtime\dependencies\pnpm\bin\pnpm.mjs D:\dsh\resources\runtime\bin"#;
+
+    #[test]
+    fn embedded_tba_serve_plugin_is_present() {
+        assert!(TBA_SERVE_JS.contains("const name = \"tba-tool-serve\""));
+        assert!(TBA_SERVE_JS.contains("kind: \"serve\""));
+        assert!(TBA_SERVE_JS.contains("owner,"));
+        assert!(TBA_PATCH.contains("tba-tool-serve.js"));
+        assert!(TBA_CLIENT.contains("id: '@local/dsh-tba-preset'"));
+        assert!(TBA_CLIENT.contains("id: 'tba-listener-list'"));
+        assert!(!TBA_CLIENT.contains("id: 'job-list'"));
+        assert!(TBA_CLIENT.contains("hooks: { jobs: ctx.jobs.state }"));
+        assert!(!TBA_CLIENT.contains("id: 'serve-list'"));
+        assert_eq!(read_version(BRIDGE_PACKAGE).as_deref(), Some("0.1.4"));
+    }
 
     #[test]
     fn parse_dsh_command_line_extracts_paths() {
@@ -746,6 +777,63 @@ mod tests {
         assert!(TBA_SHADOW.contains("harness:identity"));
     }
 
+    /// 常驻 delegation 系统提示词已下线：AGENTS.md 入口块是唯一权威，
+    /// 且它区分 ask -q 与 lead report，不能让旧规则再注入冲突口径。
+    #[test]
+    fn delegation_rule_is_not_mounted() {
+        assert!(!TBA_PATCH.contains("tba-delegation-rule"), "preset 不该再挂 delegation rule");
+        assert!(!TBA_PATCH.contains("All reports/ask/final rep"), "冲突提示词不该残留");
+    }
+
+    /// 一键安装安全性：tba 预设写 6 个文件（含 index.js、client.js），chat 分支只写 2 个；
+    /// 同内容重复写不落盘（幂等）；写失败返回带文件名的 Err，不静默跳过。
+    #[test]
+    fn bundle_write_is_idempotent_and_errors_are_visible() {
+        let root = std::env::temp_dir().join(format!("tba-bundle-write-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let tba_dir = root.join("tba");
+        let files: &[(&str, &str)] = &[
+            ("package.json", TBA_PACKAGE),
+            ("cordis.patch.yml", TBA_PATCH),
+            ("index.js", TBA_INDEX),
+            ("client.js", TBA_CLIENT),
+            ("tba-tool-serve.js", TBA_SERVE_JS),
+            ("identity-shadow.js", TBA_SHADOW),
+        ];
+        write_bundle_files(&tba_dir, files).expect("tba 预设 6 文件该写成功");
+        for (name, _) in files {
+            assert!(tba_dir.join(name).is_file(), "缺落盘文件: {name}");
+        }
+        assert_eq!(write_bundle_files(&tba_dir, files).is_ok(), true, "重复写不该失败");
+        // 幂等：内容不变时不重写（用文件修改时间比较，2 秒内不变即可判定）。
+        let mtimes: Vec<_> = files
+            .iter()
+            .map(|(n, _)| std::fs::metadata(tba_dir.join(n)).unwrap().modified().unwrap())
+            .collect();
+        std::thread::sleep(std::time::Duration::from_millis(60));
+        write_bundle_files(&tba_dir, files).unwrap();
+        let mtimes2: Vec<_> = files
+            .iter()
+            .map(|(n, _)| std::fs::metadata(tba_dir.join(n)).unwrap().modified().unwrap())
+            .collect();
+        assert_eq!(mtimes, mtimes2, "内容未变不该重写文件");
+
+        // chat 预设分支只写 2 个基础文件，不带 tba 专属插件。
+        let chat_dir = root.join("chat");
+        write_bundle(&chat_dir, CHAT_PACKAGE, CHAT_PATCH).unwrap();
+        assert!(chat_dir.join("package.json").is_file());
+        assert!(chat_dir.join("cordis.patch.yml").is_file());
+        assert!(!chat_dir.join("tba-tool-serve.js").exists(), "chat 不该带 tba 监听插件");
+
+        // 写失败（目标路径是目录）-> Err 含文件名，不吞。
+        let bad = root.join("bad");
+        std::fs::create_dir_all(bad.join("tba-tool-serve.js")).unwrap();
+        let err = write_bundle_files(&bad, files).unwrap_err();
+        assert!(err.contains("tba-tool-serve.js"), "错误该含文件名: {err}");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     #[test]
     fn plugin_decide_action_covers_all_cases() {
         // 插件没装 -> Install
@@ -815,7 +903,7 @@ mod tests {
             (TBA_DEP, "1.0.0", Some("1.0.0"), true),
             (CHAT_DEP, "1.0.0", Some("1.0.0"), true),
             (PWSH_LITE_DEP, "1.0.0", None, false),
-            (BRIDGE_DEP, "0.1.0", Some("0.1.0"), true),
+            (BRIDGE_DEP, "0.1.4", Some("0.1.4"), true),
         ];
         let mut lines = Vec::new();
         for (dep, embedded, installed, registered) in &specs {
@@ -829,14 +917,14 @@ mod tests {
         assert!(summary.contains(PWSH_LITE_DEP), "{summary}");
         assert!(summary.contains(BRIDGE_DEP), "{summary}");
         assert!(summary.contains("已安装 v1.0.0"), "{summary}");
-        assert!(summary.contains("已是最新 v0.1.0"), "{summary}");
+        assert!(summary.contains("已是最新 v0.1.4"), "{summary}");
     }
 
     #[test]
     fn bridge_embedded_source_is_readable() {
         // bridge 内嵌源码可解析出版本，且 name 对得上 BRIDGE_DEP。
         let manifest: serde_json::Value = serde_json::from_str(BRIDGE_PACKAGE).unwrap();
-        assert_eq!(read_version(BRIDGE_PACKAGE).as_deref(), Some("0.1.0"));
+        assert_eq!(read_version(BRIDGE_PACKAGE).as_deref(), Some("0.1.4"));
         assert_eq!(manifest["name"].as_str(), Some(BRIDGE_DEP));
         assert!(!BRIDGE_JS.is_empty());
         assert!(BRIDGE_PATCH.contains("dsh-tba-bridge"));
@@ -846,6 +934,16 @@ mod tests {
             "/dsh-tba-bridge/package.json"
         )).unwrap();
         assert_eq!(BRIDGE_PACKAGE, disk);
+    }
+
+    #[test]
+    fn bridge_embedded_source_routes_dispatch_to_activation() {
+        // 405 根因是已装 bundle 没有 dispatch exact route；内嵌源必须带齐路由和激活调用。
+        assert!(BRIDGE_JS.contains("const DISPATCH_PATH = '/tba-bridge/dispatch'"));
+        assert!(BRIDGE_JS.contains("path: DISPATCH_PATH, handler: dispatchHandler"));
+        assert!(BRIDGE_JS.contains("readLocalBrief(taskId)"));
+        assert!(BRIDGE_JS.contains("subagents.startActivation"));
+        assert!(BRIDGE_JS.contains("prompt: [{ type: 'text', text: brief }]"));
     }
 
     #[test]

@@ -1,6 +1,6 @@
 {
   "name": "dsh-tba-bridge",
-  "version": "0.1.0",
+  "version": "0.1.4",
   "private": true,
   "type": "module",
   "description": "通过文件握手让 tba 的 detached 监听在收到任意回复时主动唤醒 DSH 会话，无需等待后台 job 退出。",
@@ -16,7 +16,8 @@
     "package.json"
   ],
   "scripts": {
-    "check": "node --check index.js"
+    "check": "node --check index.js",
+    "test": "node --test index.test.js"
   },
   "dsh": {
     "bundle": {

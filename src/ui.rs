@@ -71,6 +71,9 @@ struct UiPrefs {
     /// 存 key 不存路径：路径换机器就失效，key 还能回落。
     #[serde(default)]
     font: String,
+    /// 裸 sub 领任务前上下文过高时自动 clear；默认关。
+    #[serde(default)]
+    auto_clear_on_sub: bool,
 }
 
 fn default_font_size() -> f32 {
@@ -82,6 +85,7 @@ impl Default for UiPrefs {
         UiPrefs {
             font_size: DEFAULT_FONT_SIZE,
             font: String::new(),
+            auto_clear_on_sub: false,
         }
     }
 }
@@ -95,6 +99,11 @@ fn load_prefs(store: &Store) -> UiPrefs {
         Ok(s) => toml::from_str(&s).unwrap_or_default(),
         Err(_) => UiPrefs::default(),
     }
+}
+
+/// 给裸 sub 用：只读开关，不暴露整个 UiPrefs。
+pub(crate) fn auto_clear_on_sub(store: &Store) -> bool {
+    load_prefs(store).auto_clear_on_sub
 }
 
 fn save_prefs(store: &Store, p: &UiPrefs) {
@@ -217,9 +226,6 @@ pub struct App {
     rx: Receiver<Ev>,
     // 没有 token 时显示引导面板
     needs_token: bool,
-    // 离线模式：不用 Teambition，项目列表 / 能力 / 文案全走本地缓存。
-    // 需要在设置页里切换，或 `TBA_OFFLINE=1` 强制打开。
-    offline: bool,
     token_input: String,
     setup_busy: bool,
     projects: Vec<(String, String)>,
@@ -234,8 +240,9 @@ pub struct App {
     view: View,
     // 项目级：通用能力「不用」名单（本地 projects/<id>/caps-off.toml）
     cap_off: HashMap<String, Vec<String>>,
-    // 界面偏好（字号）
+    // 界面偏好（字号、裸 sub 自动 clear）
     font_size: f32,
+    auto_clear_on_sub: bool,
     // 中文字体 key（空 = 自动）。改了要重装字体，所以记一份已生效的值做差异判断。
     font_choice: String,
     applied_font_choice: String,
@@ -552,9 +559,7 @@ impl App {
         let (tx, rx) = channel();
         // 先用缓存秒开，再后台刷新。
         let cached = store.load_projects_cache();
-        // 离线模式：不要求 token，项目列表直接用上次同步下来的缓存。
-        let offline = store.load_config().offline();
-        let needs_token = !offline && store.load_config().token().is_none();
+        let needs_token = store.load_config().token().is_none();
         let prefs = load_prefs(&store);
         let font_size = prefs.font_size.clamp(MIN_FONT_SIZE, MAX_FONT_SIZE);
         // 邮件表单要预填，先读一份配置（store 之后会被 move 进 App）。
@@ -573,7 +578,6 @@ impl App {
             tx,
             rx,
             needs_token,
-            offline,
             token_input: String::new(),
             setup_busy: false,
             projects: if needs_token { Vec::new() } else { cached },
@@ -584,8 +588,6 @@ impl App {
             loading_skill: None,
             status: if needs_token {
                 "还没有 Teambition 访问令牌".to_string()
-            } else if offline {
-                "离线模式：只用本地数据（项目列表、能力、文案都走缓存）".to_string()
             } else {
                 "正在连接 Teambition...".to_string()
             },
@@ -598,6 +600,7 @@ impl App {
             },
             cap_off: HashMap::new(),
             font_size,
+            auto_clear_on_sub: prefs.auto_clear_on_sub,
             font_choice: prefs.font.clone(),
             applied_font_choice: prefs.font.clone(),
             applied_font: 0.0,
@@ -800,7 +803,6 @@ impl App {
             }
         });
 
-        let offline = self.offline;
         let need_token = self.needs_token;
         ui.horizontal(|ui| {
             let scan = ui.add_enabled(
@@ -818,10 +820,10 @@ impl App {
                 self.status = "已复制 tba create 命令".to_string();
             }
         });
-        if offline || need_token {
+        if need_token {
             ui.colored_label(
                 egui::Color32::from_rgb(0xE0, 0x7B, 0x39),
-                "当前离线或没登录：可以扫候选名，但建项目需要先联网。",
+                "当前没登录：可以扫候选名，但建项目需要先登录。",
             );
         }
 
@@ -865,7 +867,7 @@ impl App {
             });
 
         ui.add_space(4.0);
-        let can = !self.create_busy && !offline && !need_token && picked.is_some();
+        let can = !self.create_busy && !need_token && picked.is_some();
         let btn = ui.add_enabled(can, egui::Button::new("建 / 复用这个项目"));
         if btn.clicked() {
             if let Some(name) = picked {
@@ -1251,19 +1253,6 @@ impl App {
     }
 
     fn reload_projects(&mut self) {
-        // 离线：不连 Teambition，直接用上次同步下来的项目列表。
-        // 「刷新」在这里的含义变成「重读缓存」，语义上说得通，按钮就不用换文案。
-        if self.offline {
-            self.projects = self.store.load_projects_cache();
-            self.loading_projects = false;
-            self.status = if self.projects.is_empty() {
-                "离线模式：本地还没有项目缓存。联网打开一次（或在设置里关掉离线）就会存下来。"
-                    .to_string()
-            } else {
-                format!("离线模式：{} 个项目（本地缓存）", self.projects.len())
-            };
-            return;
-        }
         self.loading_projects = true;
         self.status = "正在连接 Teambition...".to_string();
         self.skills.clear();
@@ -1306,19 +1295,6 @@ impl App {
             return;
         }
         self.loading_skill = Some(project_id.to_string());
-        // 离线：能力读本地缓存。能力本来就是「一段提示词 + 一个开关」，
-        // 勾选和拼装全在本地，只有存储依赖 Teambition。
-        if self.offline {
-            let items = crate::ops::cached_skills(&self.store, project_id);
-            let n = items.len();
-            self.skills.insert(project_id.to_string(), items);
-            self.loading_skill = None;
-            if n == 0 {
-                self.status = "离线模式：这个项目还没有能力缓存。联网打开一次就会存下来。"
-                    .to_string();
-            }
-            return;
-        }
         let store = self.store.clone();
         let tx = self.tx.clone();
         let pid = project_id.to_string();
@@ -1608,56 +1584,28 @@ impl eframe::App for App {
 
                 ui.with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
                     ui.add_space(8.0);
-                    if self.offline {
-                        ui.colored_label(
-                            egui::Color32::from_rgb(0xb2, 0x6a, 0x00),
-                            egui::RichText::new("离线").small(),
-                        )
-                        .on_hover_text(
-                            "离线模式：不连 Teambition，项目列表 / 能力 / 文案都走本地缓存。\
-                             在设置页可切换",
-                        );
-                    } else {
-                        ui.label(
-                            egui::RichText::new(if self.needs_token {
-                                "未登录"
-                            } else {
-                                "已登录"
-                            })
-                            .small()
-                            .weak(),
-                        );
-                    }
+                    ui.label(
+                        egui::RichText::new(if self.needs_token {
+                            "未登录"
+                        } else {
+                            "已登录"
+                        })
+                        .small()
+                        .weak(),
+                    );
                 });
             });
 
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.heading("tba · 项目与能力");
-                if self.offline {
-                    ui.colored_label(
-                        egui::Color32::from_rgb(0xb2, 0x6a, 0x00),
-                        egui::RichText::new("离线").strong(),
-                    )
-                    .on_hover_text(
-                        "不用 Teambition：项目列表和能力都读本地缓存，开工文案照常生成。\
-                         领任务 / 完成任务这类要云端才成立的操作会说明不可用。",
-                    );
-                }
                 if !self.needs_token {
-                    if ui
-                        .button(if self.offline { "重读缓存" } else { "刷新" })
-                        .clicked()
-                    {
+                    if ui.button("刷新").clicked() {
                         self.reload_projects();
                     }
                     if ui
-                        .add_enabled(!self.offline, egui::Button::new("重新登录"))
-                        .on_hover_text(if self.offline {
-                            "离线模式下不需要登录；先去设置里关掉离线"
-                        } else {
-                            "清掉本地 token 重新走登录流程"
-                        })
+                        .button("重新登录")
+                        .on_hover_text("清掉本地 token 重新走登录流程")
                         .clicked()
                     {
                         self.logout();
@@ -1866,13 +1814,11 @@ impl eframe::App for App {
                             ui.horizontal_wrapped(|ui| {
                                 let busy = self.skillmem_busy.as_deref() == Some(pid.as_str());
                                 if ui
-                                    .add_enabled(!busy && !self.offline, egui::Button::new("下载 skill+mem 到本地"))
-                                    .on_hover_text(if self.offline {
-                                        "离线模式：导出要从 Teambition 拉 skill 和记忆，先关掉离线"
-                                    } else {
+                                    .add_enabled(!busy, egui::Button::new("下载 skill+mem 到本地"))
+                                    .on_hover_text(
                                         "从 Teambition 重新拉一次，写成 data/projects/<id>/skillmem/\
                                          skill.md 和 mem.md（多个 skill、多条记忆都合并进去）"
-                                    })
+                                    )
                                     .clicked()
                                 {
                                     self.skillmem_busy = Some(pid.clone());
@@ -2403,23 +2349,16 @@ impl App {
             .default_open(self.debug_open)
             .show(ui, |ui| {
                 ui.label(
-                    egui::RichText::new(if self.offline {
-                        "离线模式：这一份来自本地缓存（data/projects/<id>/skills.json）。\
-                         勾选仍然生效；编辑 / 删除要联网，已置灰。"
-                    } else {
+                    egui::RichText::new(
                         "存 Teambition 云端、按项目隔离。勾选 = 这个项目启用；编辑/删除都改云端那条任务。"
-                    })
+                    )
                     .small()
                     .weak(),
                 );
                 if loading {
                     ui.label("正在加载…");
                 } else if rows.is_empty() {
-                    ui.label(if self.offline {
-                        "离线模式：这个项目还没有能力缓存（联网打开一次就会存下来）。"
-                    } else {
-                        "没有 tb skill。"
-                    });
+                    ui.label("没有 tb skill。");
                 }
                 for row in rows {
                     let mut on = row.on;
@@ -2434,35 +2373,25 @@ impl App {
                             self.status =
                                 format!("skill「{}」已{}", row.name, if on { "开启" } else { "关闭" });
                         }
-                        // 编辑 / 删除都走后台线程：要联网写 Teambition。离线时置灰，
-                        // 点了也只会报错，不如直接不给点。
+                        // 编辑 / 删除都走后台线程：要联网写 Teambition。
                         if ui
-                            .add_enabled(!self.offline, egui::Button::new("编辑"))
-                            .on_hover_text(if self.offline {
-                                "离线模式：改云端 skill 要联网"
-                            } else {
-                                "改正文并写回 Teambition"
-                            })
+                            .button("编辑")
+                            .on_hover_text("改正文并写回 Teambition")
                             .clicked()
                         {
                             *edit_req = Some((row.name.clone(), row.content.clone(), false));
                         }
-                        if ui
-                            .add_enabled(!self.offline, egui::Button::new("删除"))
-                            .clicked()
-                        {
+                        if ui.button("删除").clicked() {
                             *del_req = Some(row.name.clone());
                         }
                     });
                 }
                 if ui
-                    .add_enabled(!self.offline, egui::Button::new("+ 新建 skill"))
-                    .on_hover_text(if self.offline {
-                        "离线模式：新建 skill 要写 Teambition，先关掉离线"
-                    } else {
+                    .button("+ 新建 skill")
+                    .on_hover_text(
                         "写一段 markdown 存到 Teambition 的 skill 状态任务里。\
                          agent 用 `tba skills` 看到名字，用到才读正文（省 token）"
-                    })
+                    )
                     .clicked()
                 {
                     *edit_req = Some((String::new(), String::new(), true));
@@ -2587,56 +2516,10 @@ impl App {
 
     fn draw_settings(&mut self, ui: &mut egui::Ui) {
         ui.heading("设置");
-        // 离线模式：不用 Teambition 也能跑。放最上面——它决定下面这些还连不连网。
-        let env_forced = std::env::var("TBA_OFFLINE").is_ok();
-        let mut off = self.offline;
-        let resp = ui
-            .add_enabled(
-                !env_forced,
-                egui::Checkbox::new(&mut off, "离线模式（不用 Teambition）"),
-            )
-            .on_hover_text(
-                "勾上就不连 Teambition：项目列表、项目能力、开工文案全部走本地缓存，\
-                 通用能力本来就是本地的，照旧可用。\n\
-                 需要云端才成立的操作（领任务、done、ask/wait）会提示不可用。\n\
-                 缓存是联网时自动存的——所以第一次用某个项目前，先联网打开过一次。",
-            );
-        if resp.changed() {
-            let mut cfg = self.store.load_config();
-            cfg.offline = off;
-            match cfg.save(&self.store.root) {
-                Ok(()) => {
-                    self.offline = off;
-                    // 立刻生效：token 门禁、项目列表、能力缓存全跟着切。
-                    self.needs_token = !off && cfg.token().is_none();
-                    self.skills.clear();
-                    self.reload_projects();
-                    self.status = if off {
-                        "已切到离线模式：只用本地缓存".to_string()
-                    } else {
-                        "已切回在线模式：重新连 Teambition".to_string()
-                    };
-                }
-                Err(e) => self.status = format!("保存失败: {e}"),
-            }
-        }
-        if env_forced {
-            ui.label(
-                egui::RichText::new(
-                    "当前由环境变量 TBA_OFFLINE 强制指定，这里的勾选不生效（去掉环境变量即可）",
-                )
+        ui.label(
+            egui::RichText::new("在线：联网读写 Teambition。")
                 .small()
                 .weak(),
-            );
-        }
-        ui.label(
-            egui::RichText::new(if self.offline {
-                "离线中：项目与能力来自本地缓存；开工文案照常能复制。"
-            } else {
-                "在线：联网读写 Teambition。"
-            })
-            .small()
-            .weak(),
         );
         ui.add_space(8.0);
         ui.add_space(12.0);
@@ -2675,6 +2558,7 @@ impl App {
                                 &UiPrefs {
                                     font_size: v,
                                     font: self.font_choice.clone(),
+                                    auto_clear_on_sub: self.auto_clear_on_sub,
                                 },
                             );
                         }
@@ -2686,6 +2570,7 @@ impl App {
                             &UiPrefs {
                                 font_size: self.font_size,
                                 font: self.font_choice.clone(),
+                                auto_clear_on_sub: self.auto_clear_on_sub,
                             },
                         );
                     }
@@ -2696,6 +2581,7 @@ impl App {
                             &UiPrefs {
                                 font_size: self.font_size,
                                 font: self.font_choice.clone(),
+                                auto_clear_on_sub: self.auto_clear_on_sub,
                             },
                         );
                     }
@@ -2721,6 +2607,7 @@ impl App {
                                 &UiPrefs {
                                     font_size: self.font_size,
                                     font: self.font_choice.clone(),
+                                    auto_clear_on_sub: self.auto_clear_on_sub,
                                 },
                             );
                         }
@@ -2742,6 +2629,7 @@ impl App {
                                     &UiPrefs {
                                         font_size: self.font_size,
                                         font: self.font_choice.clone(),
+                                        auto_clear_on_sub: self.auto_clear_on_sub,
                                     },
                                 );
                             }
@@ -2749,11 +2637,68 @@ impl App {
                     });
                 ui.end_row();
 
+                ui.label("sub 自动清上下文");
+                let mut auto_clear = self.auto_clear_on_sub;
+                let resp = ui
+                    .checkbox(&mut auto_clear, "领任务前上下文过高时自动 clear")
+                    .on_hover_text(
+                        "勾上后，裸 tba sub 领任务写 wake 前会读当前会话投影；\n未缓存输入超过 30000 时先请求 DSH 清上下文。\n失败只告警，不影响派活。",
+                    );
+                if resp.changed() {
+                    self.auto_clear_on_sub = auto_clear;
+                    save_prefs(
+                        &self.store,
+                        &UiPrefs {
+                            font_size: self.font_size,
+                            font: self.font_choice.clone(),
+                            auto_clear_on_sub: auto_clear,
+                        },
+                    );
+                }
+                ui.end_row();
+
                 ui.label("预览");
                 ui.label(
                     egui::RichText::new("这是一段示例中文，用来观察字号效果。")
                         .size(self.font_size),
                 );
+                ui.end_row();
+
+                ui.label("建议新会话基于模型价格指标");
+                let model_keys = [
+                    "hy4flash", "dsflash", "gpt-sol", "gpt-astra",
+                    "gpt-luna", "claude-sonnet", "claude-opus", "claude-haiku",
+                ];
+                let mut advice_model = self.store.load_config().advice_model;
+                if advice_model.is_empty() { advice_model = "hy4flash".to_string(); }
+                let cur = advice_model.clone();
+                egui::ComboBox::from_id_salt("advice_model_pick")
+                    .selected_text(cur)
+                    .show_ui(ui, |ui| {
+                        for k in model_keys {
+                            if ui.selectable_label(advice_model == k, k).clicked() {
+                                let mut cfg = self.store.load_config();
+                                cfg.advice_model = k.to_string();
+                                if let Err(e) = cfg.save(&self.store.root) {
+                                    self.status = format!("保存 advice_model 失败: {e}");
+                                }
+                                advice_model = k.to_string();
+                            }
+                        }
+                    });
+                let advice_n = match advice_model.as_str() {
+                    "dsflash" => 20,
+                    "gpt-sol" | "claude-sonnet" | "claude-opus" => 50,
+                    "gpt-astra" | "gpt-luna" | "claude-haiku" => 100,
+                    _ => 40,
+                };
+                ui.end_row();
+                ui.label("");
+                ui.label(format!(
+                    "eq = cacheRead*{} + uncached；N={}",
+                    format!("{:.2}", advice_n as f64 / 1000.0).trim_end_matches('0').trim_end_matches('.'),
+                    advice_n
+                ));
                 ui.end_row();
             });
 
@@ -3214,7 +3159,7 @@ mod tests {
         let (text, has_task) = app.copy_prompt(pid, "项目一", CopyMode::ThisTask);
         assert!(has_task, "填了草稿就该带上本次任务");
         assert!(text.contains("本次任务"), "文案应有本次任务段");
-        assert!(text.contains("start"), "应让 agent 跑 start");
+        assert!(text.contains("task sub --tag aN"), "应让 agent 跑 task sub --tag aN");
         assert!(text.contains("界面里的任务标题"), "标题应进文案");
     }
 
@@ -3228,7 +3173,7 @@ mod tests {
             .insert(pid.to_string(), "# 残留草稿\n不该出现".to_string());
         let (text, has_task) = app.copy_prompt(pid, "项目二", CopyMode::Queue);
         assert!(!has_task, "领列1任务 不该带草稿");
-        assert!(text.contains("claim"), "应让 agent 跑 claim");
+        assert!(text.contains("task list"), "应让 agent 跑 task list");
         assert!(!text.contains("残留草稿"), "残留草稿不该进文案");
         assert!(!text.contains("不该出现"), "残留正文不该进文案");
     }
@@ -3251,8 +3196,12 @@ mod tests {
         let mut app = tmp_app("lang");
         let pid = "p-5";
         let (zh, _) = app.copy_prompt(pid, "项目五", CopyMode::Queue);
-        for cmd in ["claim --project", "take <", "beat <claim_id>", "ask <claim_id>"] {
+        // 新流程：裸 tba sub 监听 + tba task list 查未完成；任务统一用 task_id。
+        for cmd in ["task list --project", "tba sub", "task_id", "ask <task_id>", "events <task_id>"] {
             assert!(zh.contains(cmd), "文案必须有命令: {cmd}");
+        }
+        for gone in ["claim --project", "take <", "start --project", "beat <task_id>"] {
+            assert!(!zh.contains(gone), "文案不该再有旧命令/口径: {gone}");
         }
         // 阶段名保持中文（Teambition 上的真实名字）
         assert!(zh.contains("未完成"), "要写清领的是「未完成」");
@@ -3269,7 +3218,7 @@ mod tests {
         let mut app = tmp_app("empty");
         let (text, has_task) = app.copy_prompt("p-4", "项目四", CopyMode::ThisTask);
         assert!(!has_task);
-        assert!(text.contains("claim"));
+        assert!(text.contains("task list"));
     }
 
     // 字号偏好：默认 18，落盘到 ui.toml，读回来还是 18；越界要被夹住。
@@ -3356,17 +3305,21 @@ mod tests {
             &UiPrefs {
                 font_size: 18.0,
                 font: "simhei".to_string(),
+                auto_clear_on_sub: true,
             },
         );
         let back = load_prefs(&app.store);
         assert_eq!(back.font, "simhei");
+        assert!(back.auto_clear_on_sub, "自动 clear 开关要能读回");
         let app2 = App::new(app.store.clone());
         assert_eq!(app2.font_choice, "simhei");
+        assert!(app2.auto_clear_on_sub, "App 初始化要接上自动 clear 开关");
         // 老 ui.toml 只有 font_size 时不能因为缺 font 字段解析失败。
         std::fs::write(prefs_path(&app.store), "font_size = 20.0\n").unwrap();
         let old = load_prefs(&app.store);
         assert_eq!(old.font_size, 20.0);
         assert!(old.font.is_empty(), "缺字段应回落空串");
+        assert!(!old.auto_clear_on_sub, "缺字段默认关");
     }
 
     // 能力编辑窗的保存路径：改内置条目的正文要落盘、能读回，
