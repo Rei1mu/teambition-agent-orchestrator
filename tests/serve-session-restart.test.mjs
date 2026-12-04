@@ -60,25 +60,41 @@ applyServe({
   tools: { register: (tool) => tools.set(tool.name, tool) },
   workingDirectory: { ensure: async () => '/workspace' },
   shell: { resolve: (spec) => { specs.push(spec); return spec }, execute: async () => makeProc() },
-  get: () => undefined,
+  get: (key) => key === 'agents' ? agentRegistry : undefined,
   effect(fn) { serveCleanup = fn(); return () => serveCleanup?.() },
 })
 
-const run = (sid) => ({
-  agent: { id: sid, session: { header: { id: sid } } },
+const rootA = { id: 'session-a', session: { header: { id: 'session-a' } } }
+const agents = new Map([[rootA.id, rootA]])
+const agentRegistry = { get: (id) => agents.get(id), list: () => [...agents.values()] }
+const run = (agent) => ({
+  agent,
   signal: new AbortController().signal, callId: 'c', rootCallId: 'r',
 })
-const first = await tools.get('serve_start').execute({}, run('session-a'))
+const first = await tools.get('serve_start').execute({}, run(rootA))
 assert.equal(specs[0].env.DSH_SESSION_ID, 'session-a')
-const second = await tools.get('serve_start').execute({}, run('session-b'))
-assert.notEqual(second.jobId, first.jobId, '会话变更必须重起 listener')
-assert.equal(specs.length, 2)
-assert.equal(specs[1].env.DSH_SESSION_ID, 'session-b')
-assert.equal(procs[0].status, 'killed', '旧会话 listener 应被停掉')
 
-const reused = await tools.get('serve_start').execute({}, run('session-b'))
-assert.equal(reused.jobId, second.jobId, '同会话应复用')
-assert.equal(specs.length, 2)
+// 子代理按 AGENTS.md 也调 serve_start，但只能复用 root listener。
+const childB = {
+  id: 'session-b',
+  session: { header: { id: 'session-b', origin: 'subagent', delegationDepth: 1, parentSession: 'session-a' } },
+}
+const child = await tools.get('serve_start').execute({}, run(childB))
+assert.equal(child.jobId, first.jobId, '子代理不得重绑 root listener')
+assert.equal(specs.length, 1)
+assert.equal(procs[0].status, 'running', 'root listener 不能被子代理停掉')
+
+const reused = await tools.get('serve_start').execute({}, run(rootA))
+assert.equal(reused.jobId, first.jobId, '同会话应复用')
+assert.equal(specs.length, 1)
+
+// root 会话变更仍应重起 listener。
+const rootC = { id: 'session-c', session: { header: { id: 'session-c' } } }
+agents.set(rootC.id, rootC)
+const restarted = await tools.get('serve_start').execute({}, run(rootC))
+assert.notEqual(restarted.jobId, first.jobId, 'root 会话变更必须重起 listener')
+assert.equal(specs[1].env.DSH_SESSION_ID, 'session-c')
+assert.equal(procs[0].status, 'killed', '旧 root listener 应被停掉')
 
 const mkRes = () => ({
   statusCode: null, headers: {}, body: undefined,
@@ -90,7 +106,7 @@ const req = (headers) => ({ method: 'GET', headers, socket: { remoteAddress: '12
 let res = mkRes()
 handler(req({ 'x-tba-bridge-token': 'test-bridge-token', 'x-tba-workdir': '/workspace' }), res)
 assert.equal(res.statusCode, 200, res.body)
-assert.equal(JSON.parse(res.body).sessionId, 'session-b')
+assert.equal(JSON.parse(res.body).sessionId, 'session-c')
 
 res = mkRes()
 handler(req({ 'x-tba-bridge-token': 'bad', 'x-tba-workdir': '/workspace' }), res)

@@ -9,8 +9,11 @@ mod create;
 mod events;
 mod git;
 mod gitbutler;
+mod magpie_switch;
 mod mail;
 mod mcp_server;
+mod mortis_binding;
+mod mortis_ws;
 mod naming;
 mod oauth;
 mod ops;
@@ -208,7 +211,7 @@ pub enum Cmd {
         /// 任务链接 https://www.teambition.com/task/<id> 或裸任务 id
         target: String,
     },
-    /// 【已废弃】改用 `tba sub` 常驻监听，或 `tba task sub --tag aN` 建任务。
+    /// 【已废弃】改用 `tba sub` 常驻监听；派活走 `tba_dispatch({tag,title,brief})`。
     #[command(hide = true, visible_aliases = ["g", "r", "run"])]
     Go {
         /// 项目 id。省略则按 .tba/project 绑定解析
@@ -232,10 +235,20 @@ pub enum Cmd {
         #[arg(num_args = 0.., value_name = "TASK")]
         task: Vec<String>,
     },
+    /// 内部命令：bridge 在 DSH 会话重绑时更新 leadN.session。
+    #[command(name = "session")]
+    SessionSet {
+        /// 动作：set
+        action: String,
+        /// 工作区目录
+        cwd: String,
+        /// 新的 DSH 会话 ID
+        session_id: String,
+    },
     /// 任务中枢：裸 `tba sub` 常驻监听本项目所有「未完成」状态 task（排除子任务）。
     /// 启动时绑定 lead 任务、把不在「未完成」列的未完成任务归位，并把「已解决」任务收进「已完成」列。
     /// 用户回数字 9 时，sink 汇总所有未完成任务转「进行中」并一次性发给 lead。
-    /// lead 用 `tba task sub --tag aN` 派活，完成用 `tba task complete <task_id>`。
+    /// lead 用 `tba_dispatch({tag,title,brief})` 派活，完成用 `tba task complete <task_id>`。
     /// Run tba agent-map before dispatch; assign by advice & sub-agent relevance.
     /// 监听不退出，用 serve_start() 挂后台；给 target 派已有任务 / 跟文字建任务仍是单次动作。
     #[command(visible_aliases = ["sub", "sg"])]
@@ -252,9 +265,21 @@ pub enum Cmd {
         #[arg(long)]
         name: Option<String>,
         /// 子代理标记（字面 aN，如 a2；新子代理可省略，由 tba 自动递增分配）。
-        /// 派活由 `tba task sub --tag aN --text "简报"` 完成（新子代理省略 --tag，跳过旧会话 tag）；bridge 自动激活 subagent，stdout 只回一行 DISPATCH 日志。
+        /// 派活走 `tba_dispatch({tag,title,brief})`（tag 用 aN，续派复用原 tag）；bridge 自动激活 subagent。
         #[arg(long, visible_alias = "tag")]
         agent_tag: Option<String>,
+        /// 随 tba sub 常驻监听启动 mortis WS sink 数据源（仅 `tba sub mortis` 默认开；也可显式 --mortis-ws）。
+        #[arg(long)]
+        mortis_ws: bool,
+        /// 关闭 mortis WS sink 数据源。
+        #[arg(long)]
+        no_mortis_ws: bool,
+        /// 把当前会话绑定到 mortis-memory 的 leadN（数字）。
+        #[arg(long, value_name = "N")]
+        lead: Option<u32>,
+        /// 指定工作区目录：切过去后再解析 .tba/project 绑定（配合 ##N new --path）。
+        #[arg(long, value_name = "PATH")]
+        path: Option<String>,
         /// 新建一条任务并置「进行中」+ 看板列「进行中」：标题即后面的文字（多词直接写，不用引号）。
         /// 例：tba sub 把侧栏改窄一点
         /// 给了文字就走「建任务」分支，不再派子代理、不再领任务。
@@ -269,7 +294,7 @@ pub enum Cmd {
         #[arg(long)]
         agent: Option<String>,
     },
-    /// 【已废弃】改用 `tba task sub --tag aN` 建任务。
+    /// 【已废弃】派活走 `tba_dispatch({tag,title,brief})`。
     #[command(hide = true)]
     Start {
         /// 项目 id。省略则按 .tba/project 绑定解析
@@ -288,10 +313,10 @@ pub enum Cmd {
         #[arg(long)]
         agent: Option<String>,
     },
-    /// 任务管理：sub/new 建任务（等价）/ list 列未完成任务 / complete 完成任务（终态「已完成」）。
-    /// 对外只用 Teambition task_id；子代理 tag 用字面 aN（a1/a2/...）。
+    /// 任务管理：new 建任务 / list 列未完成任务 / complete 完成任务（终态「已完成」）。
+    /// 派活走 `tba_dispatch({tag,title,brief})`；对外只用 Teambition task_id，tag 用字面 aN（a1/a2/...）。
     Task {
-        /// sub | new | list | complete（默认 list；sub 与 new 等价：建任务+写brief+POST dispatch）
+        /// new | list | complete（默认 list；sub 是兼容别名，派活不要再用命令行，走 tba_dispatch）
         #[arg(default_value = "list")]
         action: String,
         /// 项目 id。省略则按 .tba/project 绑定解析
@@ -306,6 +331,9 @@ pub enum Cmd {
         /// new 用：任务正文（短文本）
         #[arg(long)]
         text: Option<String>,
+        /// 指定工作区目录：切过去后再解析 .tba/project 绑定（配合 ##N new --path）。
+        #[arg(long, value_name = "PATH")]
+        path: Option<String>,
         /// complete 用：Teambition task_id（或任务链接）
         target: Option<String>,
     },
@@ -331,6 +359,9 @@ pub enum Cmd {
         /// 交付报告正文。`--done` 时写进任务备注
         #[arg(long)]
         text: Option<String>,
+        /// 内部命令：bridge 回写本轮子任务用量，作为任务备注最后一行
+        #[arg(long, hide = true)]
+        usage: Option<String>,
         /// 静默：改状态/写备注/同步「待回复」字段照常，但不发邮件。
         /// 只有真正提问 `-q` 默认发邮件；`--done` 与 lead report 一律静默。
         #[arg(long)]
@@ -647,7 +678,7 @@ pub enum Cmd {
     Where,
     /// Show this session's agent map before dispatch: aN tag, task label, reuse advice.
     /// Run tba agent-map before dispatch; assign by advice & sub-agent relevance.
-    /// Reads DSH projection cache; prints no token numbers. Advice: resume / cautious / rebuild / unknown.
+    /// Reads DSH projection cache; prints no token numbers. Advice: "can use" / "do not reuse".
     /// Degrades gracefully when the cache is missing.
     AgentMap,
     /// 查任务报告入口（保留；当前无子命令）
@@ -707,16 +738,54 @@ mod tests {
         assert!(Cli::try_parse_from(["tba", "get", "status", "a1"]).is_err(), "tba get status 应被拒绝");
     }
 
-    // task sub 是 task new 的等价 action；help 必须列出 sub，派活命令也统一用 task sub。
+    // 子代理用量随最终答复一起回写；--usage 是内部参数，不进公开 help。
     #[test]
-    fn cli_help_lists_task_sub_alias() {
+    fn cli_ask_accepts_hidden_usage_flag() {
+        let parsed = Cli::try_parse_from(["tba", "ask", "task-2", "--done", "--text", "OK Done", "--usage", "用量 3K tok"]).expect("ask 必须接受 bridge 传来的 --usage");
+        match parsed.cmd {
+            Some(Cmd::Ask { usage, .. }) => assert_eq!(usage.as_deref(), Some("用量 3K tok")),
+            _ => panic!("期望 Ask 子命令"),
+        }
+        assert!(!Cli::command().render_help().to_string().contains("--usage"), "内部参数不该出现在顶层 help");
+    }
+
+    #[test]
+    fn cli_sub_accepts_lead_option() {
+        let parsed = Cli::try_parse_from(["tba", "sub", "--lead", "2"]).expect("sub 必须接受 --lead");
+        match parsed.cmd {
+            Some(Cmd::Subagent { lead, target, mortis_ws, no_mortis_ws, .. }) => {
+                assert_eq!(lead, Some(2));
+                assert!(target.is_none());
+                assert!(!mortis_ws, "普通 tba sub 默认不主动连 mortis WS");
+                assert!(!no_mortis_ws);
+            }
+            _ => panic!("期望 Subagent 子命令"),
+        }
+    }
+
+    #[test]
+    fn cli_sub_mortis_accepts_lead_option() {
+        let parsed = Cli::try_parse_from(["tba", "sub", "mortis", "--lead", "1"]).expect("sub mortis 必须接受 --lead");
+        match parsed.cmd {
+            Some(Cmd::Subagent { lead, target, .. }) => {
+                assert_eq!(lead, Some(1));
+                assert_eq!(target.as_deref(), Some("mortis"));
+            }
+            _ => panic!("期望 Subagent 子命令"),
+        }
+    }
+
+    // 派活统一走 tba_dispatch；CLI 只保留 list/complete/show 的可见指引。
+    #[test]
+    fn cli_help_points_to_tba_dispatch() {
         let help = Cli::command().render_help().to_string();
-        assert!(help.contains("tba task sub --tag aN"), "CLI help 缺 task sub 派活命令: {help}");
+        assert!(help.contains("tba_dispatch({tag,title,brief})"), "CLI help 缺 tba_dispatch: {help}");
+        assert!(!help.contains("tba task sub --tag aN"), "CLI help 不该再教 task sub: {help}");
         let mut task_cmd = Cli::command();
         let task_help = task_cmd
             .find_subcommand_mut("task")
             .map(|c| c.render_help().to_string())
             .unwrap_or_default();
-        assert!(task_help.contains("sub | new | list | complete"), "task help 缺 sub action: {task_help}");
+        assert!(task_help.contains("list | complete"), "task help 缺 list/complete: {task_help}");
     }
 }

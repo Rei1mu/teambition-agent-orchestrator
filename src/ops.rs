@@ -1,5 +1,5 @@
 use crate::config::*;
-use crate::store::{Claim, Store};
+use crate::store::{Claim, Store, TagBinding};
 use crate::tb::Tb;
 use crate::tools::*;
 use serde_json::json;
@@ -13,6 +13,8 @@ pub struct TaskRef {
     pub task_id: String,
     pub title: String,
     pub project_id: String,
+    // 实际使用的 aN：fresh 护栏跳号后可能与调用方传入的 tag 不同。
+    pub tag: String,
 }
 
 // 「未完成」列表项。note 来自备注，title 来自 Teambition content（不是 note）。
@@ -42,6 +44,56 @@ pub(crate) fn normalize_session_id(sid: &str) -> &str {
     s.strip_prefix("session-").unwrap_or(s).trim()
 }
 
+/// 子会话是否仍可能活着：投影缓存最近 24h 有更新就认为活着，prune 时宁可保留。
+fn child_session_recent(sid: &str) -> bool {
+    let sid = sid.trim();
+    if sid.is_empty() {
+        return false;
+    }
+    let mut dir = std::env::var("DSH_PROFILE_DIR")
+        .map(std::path::PathBuf::from)
+        .ok()
+        .or_else(|| {
+            std::env::var("USERPROFILE")
+                .or_else(|_| std::env::var("HOME"))
+                .ok()
+                .map(|h| std::path::PathBuf::from(h).join(".dsh"))
+        })
+        .unwrap_or_default();
+    if dir.as_os_str().is_empty() {
+        return false;
+    }
+    let sessions = loop {
+        let candidate = dir.join("storages").join("session_projcache").join("sessions");
+        if candidate.is_dir() {
+            break candidate;
+        }
+        let Some(parent) = dir.parent().map(|p| p.to_path_buf()) else { break dir };
+        if parent == dir {
+            break dir;
+        }
+        dir = parent;
+    };
+    let bare = normalize_session_id(sid);
+    for name in [
+        format!("{sid}.json"),
+        format!("session-{bare}.json"),
+        format!("{bare}.json"),
+    ] {
+        let path = sessions.join(name);
+        if let Ok(st) = std::fs::metadata(&path) {
+            if let Ok(modified) = st.modified() {
+                let age = std::time::SystemTime::now()
+                    .duration_since(modified)
+                    .unwrap_or_default()
+                    .as_secs() as i64;
+                return age < 86_400;
+            }
+        }
+    }
+    false
+}
+
 // 从标题的 `aN:` / `agent-N:` 前缀里取标签；不认其它前缀（如 lead:）。
 pub(crate) fn tag_prefix_of_title(title: &str) -> Option<&str> {
     let (head, _) = title.split_once(':')?;
@@ -65,7 +117,7 @@ pub fn write_wake_request(root: &std::path::Path, task_id: &str, raw: &str, acti
     }
 }
 
-fn bridge_token(root: &std::path::Path) -> Option<String> {
+pub(crate) fn bridge_token(root: &std::path::Path) -> Option<String> {
     if let Ok(t) = std::env::var("TBA_BRIDGE_TOKEN") {
         let t = t.trim().to_string();
         if !t.is_empty() { return Some(t) }
@@ -127,6 +179,33 @@ fn wake_role(root: &std::path::Path, task_id: &str) -> String {
     String::new()
 }
 
+// 谁在 ask：标题/tag 给 aN，session 与 tag-map 的 owner/child 绑定区分 lead 与子代理。
+fn ask_by_for(store: &Store, claim: &Claim, session_id: &str) -> String {
+    if claim.task_name.starts_with("lead:") { return "lead".to_string() }
+    let tag = tag_prefix_of_title(&claim.task_name).map(str::to_string).or_else(|| {
+        let stored = store.task_state(&claim.task_id).map(|s| s.tag).unwrap_or_default();
+        if is_agent_tag(&stored) { Some(stored) } else { None }
+    });
+    let Some(tag) = tag else { return "lead".to_string() };
+    // 按 task 自己的绑定判角色，不按调用时当前会话查全局 aN。
+    let binding = store
+        .tag_binding_for_task(&claim.task_id)
+        .map(|(_, b)| b)
+        .or_else(|| store.tag_binding_for_session(&tag, session_id));
+    if let Some(binding) = binding {
+        if !binding.child_session_id.is_empty() && binding.child_session_id == session_id {
+            return format!("subagent:{tag}");
+        }
+        if !binding.session_id.is_empty() && binding.session_id == session_id {
+            return "lead".to_string();
+        }
+        if !binding.session_id.is_empty() {
+            return format!("subagent:{tag}");
+        }
+    }
+    format!("subagent:{tag}")
+}
+
 // payload 构造单独抽出，单测能直接断言字段名（尤其 taskId / role 取代 claimId）。
 fn wake_payload(
     session_id: &str,
@@ -138,15 +217,21 @@ fn wake_payload(
     dispatch_path: Option<&str>,
 ) -> serde_json::Value {
     let cleaned = strip_reply_noise(&raw.replace("（邮件回复）", ""));
+    // ask -q 投递到 print 会话：问题可能多行带选项，必须整段送达，
+    // 不能像回复那样只取首行摘要（mortis-task kind 的 wakeText 直接用 text）。
+    let text = if action == "ask" { cleaned.clone() } else { crate::events::summary(&cleaned, 120) };
+    let store = Store { root: root.to_path_buf() };
+    let ask_by = store.task_state(task_id).map(|s| s.ask_by).unwrap_or_default();
     let mut payload = serde_json::json!({
         "sessionId": session_id,
-        "text": crate::events::summary(&cleaned, 120),
+        "text": text,
         "raw": raw,
         "ts": chrono::Local::now().to_rfc3339(),
         "action": action,
         "kind": kind,
         "taskId": task_id,
         "role": wake_role(root, task_id),
+        "askBy": ask_by,
     });
     if let Some(p) = dispatch_path { payload["dispatchPath"] = serde_json::json!(p) }
     payload
@@ -160,10 +245,26 @@ pub fn post_wake_request(
     kind: &str,
     dispatch_path: Option<&str>,
 ) -> Result<(), String> {
-    // 回 1（fin）：tba 已 finish 收尾，别白唤醒一轮。
+    // 回 1（fin）：tba 已 finish 收尾，别白唤醒一轮。保持早退在解析 session 前。
+    if action == "fin" { return Ok(()) }
+    let session_id = wake_session_id(root, task_id).ok_or("缺少 sessionId")?;
+    post_wake_request_to_session(root, &session_id, task_id, raw, action, kind, dispatch_path)
+}
+
+/// 同 post_wake_request，但 sessionId 由调用方给定（claim-free 的 aN owner session）。
+/// 仍走同一条 /tba-bridge/wake；fin 早退保留，调用方可用 child-reply 这类 action 绕开。
+pub fn post_wake_request_to_session(
+    root: &std::path::Path,
+    session_id: &str,
+    task_id: &str,
+    raw: &str,
+    action: &str,
+    kind: &str,
+    dispatch_path: Option<&str>,
+) -> Result<(), String> {
     if action == "fin" { return Ok(()) }
     let token = bridge_token(root).ok_or("缺少 bridge token")?;
-    let session_id = wake_session_id(root, task_id).ok_or("缺少 sessionId")?;
+    if session_id.trim().is_empty() { return Err("缺少 sessionId".into()) }
     let base = std::env::var("DSH_WEB_URL").map_err(|_| "缺少 DSH_WEB_URL".to_string())?;
     let base = base.trim().trim_end_matches('/');
     let url = reqwest::Url::parse(&format!("{base}/tba-bridge/wake"))
@@ -176,13 +277,87 @@ pub fn post_wake_request(
         .no_proxy()
         .timeout(std::time::Duration::from_secs(2))
         .build().map_err(|e| e.to_string())?;
-    let payload = wake_payload(&session_id, root, task_id, raw, action, kind, dispatch_path);
+    let mut payload = wake_payload(session_id.trim(), root, task_id, raw, action, kind, dispatch_path);
+    // 终答/子任务回灌必须唤醒 task 所属会话；目标丢失时绝不回退到任意活跃 root。
+    if action == "child-reply" || kind == "subagent-final" {
+        payload["strictSession"] = serde_json::json!(true);
+    }
     let resp = client.post(url)
         .header("x-tba-bridge-token", token)
         .json(&payload)
         .send().map_err(|e| e.to_string())?;
     if !resp.status().is_success() { return Err(format!("HTTP {}", resp.status())) }
     Ok(())
+}
+
+/// mortis sink 专用 wake：在标准 payload 上补 briefPath/localId/source，
+/// bridge 据此读本地 brief 并派任务外 subagent（不走普通 reply 唤醒）。
+pub fn post_mortis_wake(
+    root: &std::path::Path,
+    session_id: &str,
+    local_id: &str,
+    tag: &str,
+    brief_path: &std::path::Path,
+    raw: &str,
+    source: &str,
+) -> Result<(), String> {
+    let token = bridge_token(root).ok_or("缺少 bridge token")?;
+    if session_id.trim().is_empty() { return Err("缺少 sessionId".into()) }
+    let base = std::env::var("DSH_WEB_URL").map_err(|_| "缺少 DSH_WEB_URL".to_string())?;
+    let base = base.trim().trim_end_matches('/');
+    let url = reqwest::Url::parse(&format!("{base}/tba-bridge/wake"))
+        .map_err(|e| format!("DSH_WEB_URL 非法: {e}"))?;
+    if !matches!(url.scheme(), "http" | "https") { return Err("DSH_WEB_URL 必须是 http(s)".into()) }
+    let host = url.host_str().ok_or("DSH_WEB_URL 缺 host")?;
+    if !(host == "127.0.0.1" || host == "::1" || host.eq_ignore_ascii_case("localhost")) {
+        return Err("DSH_WEB_URL 非 loopback，拒绝 POST wake".into())
+    }
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(2))
+        .build().map_err(|e| e.to_string())?;
+    let mut payload = wake_payload(
+        session_id.trim(), root, local_id, raw, "mortis-task", "mortis-task", None,
+    );
+    payload["briefPath"] = serde_json::json!(brief_path.to_string_lossy());
+    payload["localId"] = serde_json::json!(local_id);
+    payload["tag"] = serde_json::json!(tag.trim());
+    payload["source"] = serde_json::json!(source.trim());
+    let resp = client.post(url)
+        .header("x-tba-bridge-token", token)
+        .json(&payload)
+        .send().map_err(|e| e.to_string())?;
+    if !resp.status().is_success() { return Err(format!("HTTP {}", resp.status())) }
+    Ok(())
+}
+
+/// aN 评论回复回灌父 lead。tag-map 的 session_id 是 owner/lead 会话，首选直接 POST；
+/// 老数据没有 owner session 时退回 task-state.parent 指向的 lead task。
+/// action 固定 child-reply：用户回 1 时也要让 lead 看到，不能被 fin 早退吞掉。
+pub fn notify_child_reply_to_lead(store: &Store, tag: &str, binding: &TagBinding, reply: &str) {
+    let raw = format!("（子任务 {} 回复）{}", tag.trim(), reply.trim());
+    let owner = binding.session_id.trim();
+    if !owner.is_empty() {
+        match post_wake_request_to_session(
+            &store.root, owner, &binding.task_id, &raw, "child-reply", "reply", None,
+        ) {
+            Ok(()) => return,
+            Err(e) => eprintln!("… 子任务 {tag} 回灌 lead（owner session）失败: {e}"),
+        }
+    }
+    let parent = store
+        .task_state(&binding.task_id)
+        .map(|s| s.parent.trim().to_string())
+        .filter(|p| !p.is_empty());
+    if let Some(parent_id) = parent {
+        if let Err(e) = post_wake_request(
+            &store.root, &parent_id, &raw, "child-reply", "reply", None,
+        ) {
+            eprintln!("… 子任务 {tag} 回灌 lead（父任务 {parent_id}）失败: {e}");
+        }
+    } else {
+        eprintln!("… 子任务 {tag} 回灌 lead 跳过：tag-map 无 owner session 且 task-state 无 parent");
+    }
 }
 
 // 原子派活 payload：bridge 按 taskId 读本地 brief，不再从 payload 传简报正文，
@@ -204,10 +379,25 @@ pub fn post_dispatch_request(
     task_id: &str,
     title: &str,
 ) -> Result<String, String> {
+    post_dispatch_request_for_session(root, tag, task_id, title, None)
+}
+
+/// 同 post_dispatch_request，但 sessionId 可由派活请求显式透传。
+/// tba_dispatch 经 listener 控制端点建任务时，目标会话是「发起派活的 lead」，
+/// 不能读 listener 自己的 DSH_SESSION_ID，否则任务会被激活到别的会话。
+/// 老调用没带 sid 时仍回退 env，保持兼容。
+pub fn post_dispatch_request_for_session(
+    root: &std::path::Path,
+    tag: &str,
+    task_id: &str,
+    title: &str,
+    session_override: Option<&str>,
+) -> Result<String, String> {
     let token = bridge_token(root).ok_or("缺少 bridge token")?;
-    let session_id = std::env::var("DSH_SESSION_ID")
-        .ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
-        .ok_or("缺少 DSH_SESSION_ID（要在 DSH 会话里派活）")?;
+    let session_id = dispatch_session_id(session_override);
+    if session_id.is_empty() {
+        return Err("缺少 DSH_SESSION_ID（要在 DSH 会话里派活）".to_string());
+    }
     let base = std::env::var("DSH_WEB_URL").map_err(|_| "缺少 DSH_WEB_URL".to_string())?;
     let base = base.trim().trim_end_matches('/');
     let url = reqwest::Url::parse(&format!("{base}/tba-bridge/dispatch"))
@@ -2475,9 +2665,35 @@ fn subtask_title(title: &str, tag: &str) -> String {
     if already_tagged { title.to_string() } else { format!("{tag}: {title}") }
 }
 
+/// 派活同步：Teambition 子任务 = 一个 subagent。每次 dispatch 都把标题、状态/看板列、
+/// 备注同步到远端；本地 brief 文件仍保留，bridge 用它注入完整简报。
+fn sync_dispatch_subtask(
+    store: &Store,
+    project: &str,
+    task_id: &str,
+    title: &str,
+    brief: &str,
+) -> Result<(), String> {
+    let mut ctx = Ctx::new(store.clone(), false)?;
+    let stages = ctx.ensure_stages(project)?;
+    let doing = ctx
+        .find_stage(&stages, STAGE_DOING)
+        .ok_or_else(|| "缺少「进行中」阶段".to_string())?
+        .clone();
+    let cur = ctx.task_info(task_id).map(|t| t.stage_id).unwrap_or_default();
+    ctx.move_task_if_changed(task_id, &cur, &doing)?;
+    let cfg = ctx.tb.cfg.clone();
+    if !cfg.tasklist_claim.trim().is_empty() {
+        let _ = ctx.move_to_list(task_id, project, &cfg.tasklist_claim);
+    }
+    ctx.update_task_content(task_id, title, "")?;
+    ctx.write_task_note(task_id, brief)?;
+    Ok(())
+}
+
 /// 同 tag 复用任务时也要覆盖 brief：原子派活下 bridge 直接读这个文件，
 /// 不刷新就会把上一次的简报派给新 subagent。
-fn refresh_brief_for_reuse(store: &Store, project: &str, task_id: &str, title: &str, text: &str) {
+fn refresh_brief_for_reuse(store: &Store, project: &str, task_id: &str, title: &str, text: &str) -> Result<(), String> {
     let claim = Claim {
         claim_id: String::new(),
         task_id: task_id.to_string(),
@@ -2500,6 +2716,7 @@ fn refresh_brief_for_reuse(store: &Store, project: &str, task_id: &str, title: &
     if let Err(e) = write_local_brief(task_id, &brief) {
         eprintln!("⚠ 复用任务 {task_id} 的简报刷新失败（bridge 会读到旧简报）: {e}");
     }
+    sync_dispatch_subtask(store, project, task_id, title, &brief)
 }
 
 /// 复用旧 aN 任务时把父子关系迁到当前会话的 lead。
@@ -2515,63 +2732,135 @@ fn reparent_reused_subtask(store: &Store, task_id: &str, lead_task_id: &str) {
     record_local_parent(store, task_id, lead_task_id);
 }
 
+// fresh 派活护栏：同 tag 在当前 lead 下已有活动子任务时返回其 task_id。
+// 用本地 parent 映射判“属于当前 lead”，claim/task-state 判“仍活动”。
+fn active_child_task_id_for_tag_under_lead(
+    store: &Store,
+    project_id: &str,
+    tag: &str,
+    lead_task_id: &str,
+    session_id: &str,
+) -> Option<String> {
+    let b = store.tag_binding_for_session(tag, session_id)?;
+    let id = b.task_id.trim();
+    if id.is_empty() {
+        return None;
+    }
+    let st = store.task_state(id)?;
+    if st.parent.trim() != lead_task_id {
+        return None;
+    }
+    if !st.session.is_empty()
+        || !st.ask_at.is_empty()
+        || st.collect_staged
+        || st.collect_reported
+    {
+        return Some(id.to_string());
+    }
+    if let Some(c) = find_active_claim_by_tag(store, project_id, tag) {
+        if c.task_id == id {
+            return Some(id.to_string());
+        }
+    }
+    if store.active_claims().iter().any(|c| c.task_id == id && c.active()) {
+        return Some(id.to_string());
+    }
+    None
+}
+
 /// 直接建任务：状态「进行中」+ 看板列「进行中」，tag 写进 claim.note 首行。
 /// tag 用 aN（a1/a2/…）；兼容读取老写法 agent-N；同 tag 已有活动任务就直接复用。
 /// 显式 --tag / 续派同一个子代理：沿用同 tag 已绑定的 task_id。
 pub fn task_new(store: &Store, project: &str, title: &str, text: &str, tag: &str) -> Result<TaskRef, String> {
-    task_new_impl(store, project, title, text, tag, true)
+    task_new_impl(store, project, title, text, tag, true, None)
+}
+
+/// 显式会话版：tba_dispatch 透传发起会话时用它建任务并落绑定。
+pub fn task_new_for_session(
+    store: &Store,
+    project: &str,
+    title: &str,
+    text: &str,
+    tag: &str,
+    session_id: Option<&str>,
+) -> Result<TaskRef, String> {
+    task_new_impl(store, project, title, text, tag, true, session_id)
 }
 
 /// 新建子代理（自动分配的 aN）：哪怕旧会话用过同一个 aN，也建新任务并覆盖绑定，
 /// 不复用旧会话的 task_id，保证本会话 lead / 子任务的 task_id/session_id 绑定正确。
 pub fn task_new_fresh(store: &Store, project: &str, title: &str, text: &str, tag: &str) -> Result<TaskRef, String> {
-    task_new_impl(store, project, title, text, tag, false)
+    task_new_impl(store, project, title, text, tag, false, None)
 }
 
-fn task_new_impl(store: &Store, project: &str, title: &str, text: &str, tag: &str, reuse_existing: bool) -> Result<TaskRef, String> {
-    let tag = tag.trim();
-    if !tag.is_empty() && !is_agent_tag(tag) {
+fn task_new_impl(
+    store: &Store,
+    project: &str,
+    title: &str,
+    text: &str,
+    tag: &str,
+    reuse_existing: bool,
+    session_override: Option<&str>,
+) -> Result<TaskRef, String> {
+    let mut tag = tag.trim().to_string();
+    if !tag.is_empty() && !is_agent_tag(&tag) {
         return Err(format!("tag 必须是 aN（a1/a2/…），收到「{tag}」"));
     }
 
     // task new（派活）联动当前会话绑定的 lead：按 task id 拉回「进行中」+ 列「进行中」，
     // 哪怕它原本在「已完成」列也照常流转；只动这一条，不碰新派的子任务。
-    let lead_task_id = lead_task_id_for_parent(store, project)?;
-    if let Err(e) = sync_lead_stage_by_task_id(store, project, &lead_task_id, STAGE_DOING) {
+    let current_sid = binding_session(session_override);
+    let lead_task_id = lead_task_id_for_parent_for_session(store, project, &current_sid)?;
+    if let Err(e) = sync_lead_stage_by_task_id_for_session(
+        store, project, &lead_task_id, STAGE_DOING, &current_sid,
+    ) {
         eprintln!("⚠ lead 任务状态/看板列联动失败（{lead_task_id}）: {e}");
     }
 
-    // 显式续派：同 tag 有绑定就沿用 task_id；旧会话留下的绑定也复用并迁父到当前 lead。
-    // 自动分配的 aN（reuse_existing=false）走下面新建分支，不复用旧会话任务。
-    let current_sid = std::env::var("DSH_SESSION_ID").unwrap_or_default();
+    // fresh（省略 --tag）：tag 号在当前 lead 下已经有活动子任务就自动跳号。
+    // 显式 --tag 是“续派同一个子代理”，不走这里，仍复用旧 task_id。
+    if !reuse_existing && !tag.is_empty() {
+        let mut n = agent_tag_number(&tag).unwrap_or(1);
+        while active_child_task_id_for_tag_under_lead(store, project, &tag, &lead_task_id, &current_sid).is_some() {
+            n += 1;
+            if n > 999 {
+                return Err("本会话 a1..a999 都已占用；请显式 --tag aN 续派或先清理旧任务".to_string());
+            }
+            tag = format!("a{n}");
+        }
+    }
+
+    // 显式续派：只复用本会话同 tag 的任务；别的会话用过 a1 不占用本会话的 a1。
     if reuse_existing && !tag.is_empty() {
-        if let Some(b) = store.tag_binding(tag) {
+        if let Some(b) = store.tag_binding_for_session(&tag, &current_sid) {
             let id = b.task_id.trim();
             if !id.is_empty() {
                 let project_id = if b.project_id.trim().is_empty() { project.to_string() } else { b.project_id.clone() };
-                let title = subtask_title(title, tag);
+                let title = subtask_title(title, &tag);
                 reparent_reused_subtask(store, id, &lead_task_id);
-                // 覆盖写当前 session；空 session 时 set_tag_binding 会保留旧值。
-                store.set_tag_binding(tag, id, current_sid.trim(), &project_id)
+                store.set_tag_binding(&tag, id, current_sid.trim(), &project_id)
                     .unwrap_or_else(|e| eprintln!("⚠ 更新 tag {tag} 的 session 绑定失败: {e}"));
-                refresh_brief_for_reuse(store, &project_id, id, &title, text);
+                refresh_brief_for_reuse(store, &project_id, id, &title, text)?;
                 return Ok(TaskRef {
                     task_id: id.to_string(),
                     title,
                     project_id,
+                    tag,
                 });
             }
         }
     }
-    let agent = if tag.is_empty() { current_agent() } else { tag.to_string() };
+    let agent = if tag.is_empty() { current_agent() } else { tag.clone() };
     // 子任务挂在**当前 session_id 对应**的 lead 任务下（前面已按绑定拉回进行中）。
-    let title = subtask_title(title, tag);
+    let title = subtask_title(title, &tag);
     // 简报走本地文件通道，不再写进 Teambition 备注（备注回归纯报告槽）：
     // 建任务时 note 留空，完整简报由下面的 write_local_brief 落到 data/briefs/<task_id>.md。
     let started = start_with_parent(store, project, &title, "", &agent, &lead_task_id, true)?;
-    apply_agent_tag(store, &started.claim, tag)?;
+    apply_agent_tag(store, &started.claim, &tag)?;
     // claim 台账可能被清理，aN -> task_id 另写独立映射；tba ask <aN> 只认这份。
-    record_task_tag_binding(store, tag, &started.claim.task_id, &started.claim.project_id);
+    record_task_tag_binding_for_session(
+        store, &tag, &started.claim.task_id, &started.claim.project_id, Some(&current_sid),
+    );
     // 不再回读 claim 台账：start_with_parent 返回的临时 Claim 已带全套字段。
     let claim = started.claim;
     let skills = cached_skills(store, project);
@@ -2580,10 +2869,12 @@ fn task_new_impl(store: &Store, project: &str, title: &str, text: &str, tag: &st
     if let Err(e) = write_local_brief(&claim.task_id, &brief) {
         eprintln!("⚠ 简报写入本地 brief 文件失败（派活会被 bridge 拦）: {e}");
     }
+    sync_dispatch_subtask(store, project, &claim.task_id, &title, &brief)?;
     Ok(TaskRef {
         task_id: claim.task_id,
         title: claim.task_name,
         project_id: claim.project_id,
+        tag,
     })
 }
 
@@ -2622,6 +2913,7 @@ pub fn task_complete(store: &Store, task_id: &str) -> Result<TaskRef, String> {
         task_id,
         title: info.title,
         project_id,
+        tag: String::new(),
     })
 }
 
@@ -2660,15 +2952,70 @@ pub(crate) fn lead_title() -> String {
     lead_title_for(&sid)
 }
 
+/// 本地绑定用的会话：显式透传优先，其次 env，最后回落 tba hello 的 agent 名。
+fn binding_session(session_override: Option<&str>) -> String {
+    let explicit = session_override.unwrap_or("").trim();
+    if !explicit.is_empty() { return explicit.to_string() }
+    let env = std::env::var("DSH_SESSION_ID").unwrap_or_default();
+    let env = env.trim();
+    if !env.is_empty() { return env.to_string() }
+    current_agent()
+}
+
+/// wake/dispatch 用的 DSH 会话：只认显式 sid 或 env，绝不拿 hello 名冒充会话 id。
+fn dispatch_session_id(session_override: Option<&str>) -> String {
+    let explicit = session_override.unwrap_or("").trim();
+    if !explicit.is_empty() { return explicit.to_string() }
+    std::env::var("DSH_SESSION_ID").unwrap_or_default().trim().to_string()
+}
+
 /// 会话 -> lead 任务绑定。写在 data/lead-sessions/<session>.tasks.json，
 /// 以 project_id 为二级键；同一会话第二次调用复用，不重复建 lead 任务。
 /// 返回 (task_id, 是否新建)。
 pub fn bind_lead_task_id(store: &Store, project_id: &str) -> Result<(String, bool), String> {
-    let session = std::env::var("DSH_SESSION_ID")
+    let session = binding_session(None);
+    bind_lead_task_id_for_session(store, project_id, &session)
+}
+
+/// lead 任务绑定的唯一落盘点：MMKV（mortis leadN）与 tasks.json 必须指向同一份。
+pub fn write_lead_task_binding_for_session(
+    store: &Store,
+    session_id: &str,
+    project_id: &str,
+    task_id: &str,
+) -> Result<(), String> {
+    let session = session_id.trim();
+    if session.is_empty() || task_id.trim().is_empty() {
+        return Err("session/task_id 不能为空".into());
+    }
+    let path = store
+        .root
+        .join("lead-sessions")
+        .join(format!("{}.tasks.json", safe_session_file_name(session)));
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let mut v = std::fs::read_to_string(&path)
         .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(current_agent);
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .unwrap_or_else(|| serde_json::json!({}));
+    if !v.is_object() {
+        v = serde_json::json!({});
+    }
+    v[project_id] = serde_json::json!(task_id.trim());
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    std::fs::write(&tmp, v.to_string()).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, &path).map_err(|e| e.to_string())
+}
+
+/// 显式会话版：tba_dispatch 透传的发起会话用它建/复用 lead 任务。
+pub(crate) fn bind_lead_task_id_for_session(
+    store: &Store,
+    project_id: &str,
+    session_id: &str,
+) -> Result<(String, bool), String> {
+    let session = session_id.trim();
+    let session = if session.is_empty() { current_agent() } else { session.to_string() };
     let path = store
         .root
         .join("lead-sessions")
@@ -2682,8 +3029,10 @@ pub fn bind_lead_task_id(store: &Store, project_id: &str) -> Result<(String, boo
     }
     // 新会话/新 lead：旧会话留下的邮件水位与 session 绑定整表作废。
     clear_stale_task_state(store);
+    // 新会话按需归档旧 owner 的 binding；活跃任务/仍活着的子会话不会动。
+    let _ = store.prune_tag_map(&session, 7, child_session_recent);
     let agent = current_agent();
-    let title = lead_title();
+    let title = lead_title_for(&session);
     let title = if store
         .active_claims()
         .iter()
@@ -2702,15 +3051,8 @@ pub fn bind_lead_task_id(store: &Store, project_id: &str) -> Result<(String, boo
     if !v.is_object() {
         v = serde_json::json!({});
     }
-    v[project_id] = serde_json::json!(task_id);
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
-    let _ = std::fs::write(&tmp, v.to_string()).and_then(|_| std::fs::rename(&tmp, &path));
-    if let Ok(sid) = std::env::var("DSH_SESSION_ID") {
-        record_lead_session(store, sid.trim(), &result.claim, None);
-    }
+    write_lead_task_binding_for_session(store, &session, project_id, &task_id)?;
+    record_lead_session(store, &session, &result.claim, None);
     Ok((task_id, true))
 }
 
@@ -2800,11 +3142,7 @@ fn clear_lead_binding(store: &Store, project_id: &str) {
 }
 
 fn cached_lead_task_id(store: &Store, project_id: &str) -> Option<String> {
-    let session = std::env::var("DSH_SESSION_ID")
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(current_agent);
+    let session = binding_session(None);
     lead_task_id_for_session(store, project_id, &session)
 }
 
@@ -2830,7 +3168,19 @@ pub(crate) fn sync_lead_stage_by_task_id(
     lead_task_id: &str,
     stage_name: &str,
 ) -> Result<bool, String> {
-    if cached_lead_task_id(store, project_id).as_deref() != Some(lead_task_id) {
+    let session = binding_session(None);
+    sync_lead_stage_by_task_id_for_session(store, project_id, lead_task_id, stage_name, &session)
+}
+
+/// 显式会话版：派活只拉回发起会话绑定的 lead，绝不碰 listener 自己的 lead。
+pub(crate) fn sync_lead_stage_by_task_id_for_session(
+    store: &Store,
+    project_id: &str,
+    lead_task_id: &str,
+    stage_name: &str,
+    session_id: &str,
+) -> Result<bool, String> {
+    if lead_task_id_for_session(store, project_id, session_id).as_deref() != Some(lead_task_id) {
         return Ok(false);
     }
     let mut ctx = Ctx::new(store.clone(), false)?;
@@ -2885,11 +3235,21 @@ fn lead_claim_by_binding(store: &Store, project_id: &str) -> Option<Claim> {
 /// 「lead 已解决」而重建；只有绑定指向的 lead 本地已无 claim（或已彻底完成）时才重建。
 /// 这样 a4 时代的「已解决就重建 lead」兜底按需简化为「缺失才重建」。
 pub fn lead_task_id_for_parent(store: &Store, project_id: &str) -> Result<String, String> {
+    let session = binding_session(None);
+    lead_task_id_for_parent_for_session(store, project_id, &session)
+}
+
+/// 显式会话版：优先读该会话的 lead 绑定，没有才为该会话建一条。
+pub(crate) fn lead_task_id_for_parent_for_session(
+    store: &Store,
+    project_id: &str,
+    session_id: &str,
+) -> Result<String, String> {
     // 绑定文件是唯一权威：claim 台账可能被清理，不再拿 claim 是否存在判断绑定是否有效。
-    if let Some(id) = cached_lead_task_id(store, project_id) {
+    if let Some(id) = lead_task_id_for_session(store, project_id, session_id) {
         return Ok(id);
     }
-    bind_lead_task_id(store, project_id).map(|(id, _)| id)
+    bind_lead_task_id_for_session(store, project_id, session_id).map(|(id, _)| id)
 }
 
 /// sub 启动第一步：当前会话在远端是否已有 lead task。
@@ -3609,16 +3969,18 @@ fn sync_reply_field(ctx: &mut Ctx, claim: &Claim, text: &str) {
 // 提问：进行中 -> 待回复（列3），把问题写进任务备注等用户评论回复。
 // 保留发邮件（真正提问路径）；静默场景直接调 ask_with_report(..., false)。
 pub fn ask(store: &Store, claim_id: &str, question: &str) -> Result<Claim, String> {
-    ask_with_report(store, claim_id, question, None, true)
+    ask_with_report(store, claim_id, question, None, None, true)
 }
 
 // 同 ask，但把交付报告正文一起写进任务备注；网页按任务 id 读回。
+// usage_line 由 bridge 从子会话投影缓存算出的本轮用量，附在备注最后一行。
 // send_mail=false：改状态/写备注/同步「待回复」字段照常，只跳过邮件与邮件水位。
 pub fn ask_with_report(
     store: &Store,
     claim_id: &str,
     question: &str,
     report: Option<&str>,
+    usage_line: Option<&str>,
     send_mail: bool,
 ) -> Result<Claim, String> {
     let mut claim = ask_claim_snapshot(store, claim_id)?;
@@ -3652,12 +4014,13 @@ pub fn ask_with_report(
 
     // 未完成计数只算一次：邮件、「待回复」字段共用同一份文案。
     let unfin_suffix = unfinished_count_suffix(store, &claim.project_id);
-    // 子代理报告仍整段覆盖 note（留纯报告正文）；
+    // 子代理报告整段覆盖 note（报告正文 + 本轮用量行）；
     // lead 任务的备注由 bridge 统一维护（最后一行是用量），tba 只发邮件/同步字段。
     let report_text = report.map(str::trim).filter(|s| !s.is_empty());
     if let Some(r) = report_text {
         if !claim.task_name.starts_with("lead:") {
-            ctx.write_task_note(&claim.task_id, r)?;
+            let note = lead_usage_note_body(r, usage_line.unwrap_or(""));
+            ctx.write_task_note(&claim.task_id, &note)?;
         }
         // 子代理交回报告 = 这条活干完了，本地 brief 留着没用还占磁盘，顺手清掉。
         remove_local_brief(&claim.task_id);
@@ -3678,18 +4041,24 @@ pub fn ask_with_report(
     // 以前取评论的 createTime，现在 agent 不写评论了，直接取本地时间。
     let asked_at = chrono::Local::now().to_rfc3339();
 
-    // 落盘本会话 id：唤醒桥用它作为 sessionId。统一写 data/task-state.json 的 task_id 条目，
-    // 与邮件水位同文件；旧 waits/<id>.session 只在 wake_session_id 里只读兼容。
-    if let Ok(sid) = std::env::var("DSH_SESSION_ID") {
-        let sid = sid.trim().to_string();
-        if !sid.is_empty() {
-            if let Err(e) = store.update_task_state(&claim.task_id, |s| s.session = sid) {
-                eprintln!("⚠ 记不下会话绑定（唤醒可能落到旧会话）: {e}");
-            }
+    // 落盘本会话 id + 提问人：唤醒桥用 session 精确投递，askBy 防止子代理失败回灌 lead。
+    // 统一写 data/task-state.json 的 task_id 条目，与邮件水位同文件。
+    let session_id = std::env::var("DSH_SESSION_ID")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_default();
+    let ask_by = ask_by_for(store, &claim, &session_id);
+    if !session_id.is_empty() || !ask_by.is_empty() {
+        if let Err(e) = store.update_task_state(&claim.task_id, |s| {
+            if !session_id.is_empty() { s.session = session_id.clone(); }
+            s.ask_by = ask_by.clone();
+        }) {
+            eprintln!("⚠ 记不下会话绑定/提问人（唤醒可能落到旧会话）: {e}");
         }
     }
     // aN 映射是 claim-free 的；子代理自己的 session_id 只有它 ask 时才拿得到，顺手回填。
-    fill_tag_binding_session_if_any(store, &claim.task_id);
+    fill_child_session_if_any(store, &claim.task_id);
 
     let cur = ctx
         .task_info(&claim.task_id)
@@ -3730,6 +4099,10 @@ pub fn ask_with_report(
         if let Err(e) = notify_by_mail(store, &ctx.tb.cfg, &claim, q, &claim.last_note, &unfin_suffix) {
             eprintln!("⚠ 邮件没发出去（问题已写进「待回复」字段，不影响回数字）: {e}");
         }
+        // 除固定邮箱外，同一问题按已 print 的 mortis 会话逐条投递。
+        // 走与邮件回传相同的 /tba-bridge/wake（payload 带 taskId/role），
+        // 用户在该会话里的回复照旧由 mortis-memory -> tba 回灌。
+        notify_printed_sessions(store, &claim, q);
     }
     if claim.task_name.starts_with("lead:") {
         if let Ok(sid) = std::env::var("DSH_SESSION_ID") {
@@ -3819,7 +4192,47 @@ fn lead_usage_note_body(content: &str, usage_line: &str) -> String {
 
 // bridge 每轮 lead 对话结束整段覆盖备注：按会话绑定找 lead claim，
 // 内容为本轮 user + lead 回复，最后一行是用量。只认活动的 lead 任务；子代理任务不碰。
+fn lead_unbind_cleanup_path() -> std::path::PathBuf {
+    crate::config::data_dir().join("lead-unbind-cleanups.json")
+}
+
+/// unbind 后通过 tba 落本地清理记录：DSH 断连也能在下次 bridge 刷新时清掉旧 leadN 标签。
+fn record_lead_unbind_cleanup(session_id: &str, lead_n: u32) -> Result<(), String> {
+    let session_id = session_id.trim();
+    if session_id.is_empty() { return Ok(()) }
+    let path = lead_unbind_cleanup_path();
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
+    let mut rows: Vec<serde_json::Value> = std::fs::read_to_string(&path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v.as_array().cloned())
+        .unwrap_or_default();
+    rows.retain(|row| {
+        row.get("session_id").and_then(serde_json::Value::as_str) != Some(session_id)
+            || row.get("lead_n").and_then(serde_json::Value::as_u64) != Some(lead_n as u64)
+    });
+    rows.push(serde_json::json!({
+        "session_id": session_id,
+        "lead_n": lead_n,
+        "at": chrono::Local::now().to_rfc3339(),
+    }));
+    if rows.len() > 200 { rows.drain(0..rows.len() - 200); }
+    let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+    if std::fs::write(&tmp, serde_json::Value::Array(rows).to_string()).is_ok() {
+        let _ = std::fs::rename(tmp, path);
+    }
+    Ok(())
+}
+
 pub fn lead_usage(store: &Store, session_id: &str, content: &str, usage_line: &str) -> Result<bool, String> {
+    if let Some(n) = usage_line.trim().strip_prefix("lead-unbind:") {
+        if let Ok(n) = n.parse::<u32>() {
+            record_lead_unbind_cleanup(session_id, n)?;
+            return Ok(true);
+        }
+    }
     let note = lead_usage_note_body(content, usage_line);
     if note.is_empty() { return Ok(false) }
     let raw = match std::fs::read_to_string(lead_session_map_path(&store.root, session_id)) {
@@ -3938,7 +4351,7 @@ pub fn lead_report(store: &Store, content: &str) -> Result<Claim, String> {
     // 报告正文通过 report 参数交给 ask_with_report：它会把 last_note 设为报告，
     // 并把同一份正文同步进「待回复」字段，同时把绑定的 lead 拉回「已解决」。
     // 之前这里又开两个 Ctx 重复做同样的 stage/reply 联动，多花十几秒 RPC，删掉。
-    ask_with_report(store, &lead.claim_id, DONE_QUESTION, Some(&body), false)
+    ask_with_report(store, &lead.claim_id, DONE_QUESTION, Some(&body), None, false)
 }
 
 // 回 1 联动收尾：按收尾的是谁，决定收哪些 peer。
@@ -4238,6 +4651,23 @@ fn notify_by_mail(
             Ok(())
         }
         Err(e) => Err(e),
+    }
+}
+
+/// ask -q 的第二条投递通道：枚举 mortis-lead MMKV 里已 print 的会话，
+/// 按各自的 sessionId 把问题 POST 到 /tba-bridge/wake。
+/// 与邮件监听回传链路兼容：沿用 wake payload 的 taskId/role，不另立协议；
+/// 单条失败只告警，不影响其它会话与 ask 本身。
+pub fn notify_printed_sessions(store: &Store, claim: &Claim, question: &str) {
+    let sessions = crate::mortis_binding::print_sessions();
+    if sessions.is_empty() { return }
+    for p in sessions {
+        match post_wake_request_to_session(
+            &store.root, &p.session, &claim.task_id, question, "ask", "mortis-task", None,
+        ) {
+            Ok(()) => eprintln!("已向 print 会话投递问题：lead{} {}", p.n, p.session),
+            Err(e) => eprintln!("⚠ print 会话投递失败（lead{} {}）：{e}", p.n, p.session),
+        }
     }
 }
 
@@ -4755,9 +5185,15 @@ pub fn find_active_claim_by_tag(store: &Store, project_id: &str, tag: &str) -> O
 /// aN -> task_id：只读 data/tag-map.json，完全不依赖 claim 台账。
 /// task_new 建任务时落绑定；claim 被清理后依然能解析。
 pub fn task_id_for_agent_tag(store: &Store, tag: &str) -> Option<String> {
+    let sid = std::env::var("DSH_SESSION_ID").unwrap_or_default();
+    task_id_for_agent_tag_for_session(store, tag, &sid)
+}
+
+/// 指定会话的 aN -> task_id：dispatch/reuse 只查本会话，绝不跨 owner。
+pub fn task_id_for_agent_tag_for_session(store: &Store, tag: &str, session_id: &str) -> Option<String> {
     let tag = tag.trim();
     if !is_agent_tag(tag) { return None; }
-    store.tag_binding(tag).and_then(|b| {
+    store.tag_binding_for_session(tag, session_id).and_then(|b| {
         let id = b.task_id.trim();
         if id.is_empty() { None } else { Some(id.to_string()) }
     })
@@ -4770,49 +5206,95 @@ fn agent_tag_number(tag: &str) -> Option<usize> {
     digits.parse::<usize>().ok()
 }
 
-/// 新子代理按**当前 session** 从 a1 重新计数：只统计本会话已绑定的 aN，
-/// 别的会话用过的号段不占用本会话（tag-map 覆盖式写入，重号会改绑到新任务）。
+/// 新子代理按**owner/lead session** 从 a1 重新计数：只统计本会话创建/续派的 aN。
+/// child_session_id 绝不计入——子代理第一次 ask 后会把它写好，旧口径会误判 aN 没用过。
 /// 没有 session id 时退回旧口径，避开全局已用号，防止误覆盖别的会话绑定。
-pub fn next_agent_tag(store: &Store) -> String {
+pub fn next_agent_tag(store: &Store) -> Result<String, String> {
     let map = store.load_tag_map();
     let current_sid = std::env::var("DSH_SESSION_ID").unwrap_or_default();
     let current = normalize_session_id(&current_sid);
+    let claims = store.load_claims();
     let mut used_current = std::collections::HashSet::new();
     let mut used_all = std::collections::HashSet::new();
-    for (tag, b) in &map {
+
+    for (key, b) in &map {
         if b.task_id.trim().is_empty() { continue; }
-        let Some(n) = agent_tag_number(tag) else { continue };
+        let Some(n) = agent_tag_number(crate::store::Store::tag_from_map_key(key)) else { continue };
         used_all.insert(n);
-        if !current.is_empty() && normalize_session_id(&b.session_id) == current {
+
+        let mut owner = normalize_session_id(&b.session_id);
+        // 防御：老数据若迁移失败但父 lead claim 还在，仍按当前会话计入。
+        if owner.is_empty() {
+            if let Some(st) = store.task_state(&b.task_id) {
+                let parent = st.parent.trim();
+                if !parent.is_empty() {
+                    owner = claims
+                        .iter()
+                        .find(|c| c.task_id == parent && c.task_name.starts_with("lead:"))
+                        .and_then(|c| c.task_name.strip_prefix("lead:"))
+                        .map(str::trim)
+                        .map(normalize_session_id)
+                        .unwrap_or("");
+                }
+            }
+        }
+        if !current.is_empty() && owner == current {
             used_current.insert(n);
         }
     }
+
     if current.is_empty() {
         let mut n = used_all.iter().copied().max().unwrap_or(0) + 1;
         while used_all.contains(&n) { n += 1; }
-        return format!("a{n}");
+        return if n > 999 {
+            Err("全局 a1..a999 都已占用；请在 DSH 会话里派活或显式 --tag aN".to_string())
+        } else {
+            Ok(format!("a{n}"))
+        };
     }
     let mut n = 1usize;
     while used_current.contains(&n) { n += 1; }
-    format!("a{n}")
+    if n > 999 {
+        Err("本会话 a1..a999 都已占用；请显式 --tag aN 续派或先清理旧任务".to_string())
+    } else {
+        Ok(format!("a{n}"))
+    }
 }
 
-/// 建任务时落 aN 绑定：tag -> task_id + 当前会话 id。
-/// 子代理自己的 session_id 在它首次 ask 时回填（见 fill_tag_binding_session_if_any）。
+/// 建任务时落 aN 绑定：tag -> task_id + 当前会话 id（owner）。
+/// 子代理自己的 session_id 在它首次 ask 时回填（见 fill_child_session_if_any）。
 pub fn record_task_tag_binding(store: &Store, tag: &str, task_id: &str, project_id: &str) {
+    let session = std::env::var("DSH_SESSION_ID").unwrap_or_default();
+    record_task_tag_binding_for_session(store, tag, task_id, project_id, Some(&session));
+}
+
+/// 显式会话版：owner 写发起派活的会话，不写 listener 自己的 sid。
+pub fn record_task_tag_binding_for_session(
+    store: &Store,
+    tag: &str,
+    task_id: &str,
+    project_id: &str,
+    session_override: Option<&str>,
+) {
     let tag = tag.trim();
     if !is_agent_tag(tag) { return; }
-    let session = std::env::var("DSH_SESSION_ID").unwrap_or_default();
-    if let Err(e) = store.set_tag_binding(tag, task_id, session.trim(), project_id) {
+    let session = session_override.unwrap_or("").trim();
+    if let Err(e) = store.set_tag_binding(tag, task_id, session, project_id) {
         eprintln!("⚠ 记不下 aN 映射（tba ask <aN> 可能解析不到）: {e}");
     }
 }
 
-/// 子代理首次 ask 时把它自己的 session_id 回填到 aN 映射。
-pub fn fill_tag_binding_session_if_any(store: &Store, task_id: &str) {
+/// 子代理首次 ask 时把它自己的 session_id 回填到 child_session_id。
+pub fn fill_child_session_if_any(store: &Store, task_id: &str) {
     if let Ok(sid) = std::env::var("DSH_SESSION_ID") {
-        store.fill_tag_binding_session(task_id, sid.trim());
+        store.fill_tag_child_session(task_id, sid.trim());
     }
+}
+
+#[allow(dead_code)]
+#[deprecated(note = "use fill_child_session_if_any")]
+pub fn fill_tag_binding_session_if_any(store: &Store, task_id: &str) {
+    fill_child_session_if_any(store, task_id);
 }
 
 /// 派子代理打 tag：代码保证同 aN（兼容 agent-N）在同项目只留一条活动 claim。
@@ -4925,7 +5407,7 @@ pub fn subagent_brief(
     // 派活/提问/收尾规则已经全在 AGENTS.md 入口块里，简报再抄一遍纯浪费 token——
     // 每个子代理简报都要重发，重复的部分按份数计费。这里只留一行指路。
     s.push_str(&format!(
-        "\n主代理：新子代理跑 `tba task sub --text \"简报\"` 并省略 --tag（tba 分配递增 aN，跳过别的 session 的旧 tag；继续同一子代理才传 --tag aN），--title 可省；bridge 自动激活 subagent；stdout 的 `DISPATCH aN <task_id>` 只作日志回执，别再复制去调 subagent；对用户只 `tba lead report --text \"<一句结论>\"`。Run tba agent-map before dispatch; assign by advice & sub-agent relevance. {}\n",
+        "\n主代理：新子代理调 `tba_dispatch({{tag,title,brief}})`（tag 用 aN，续派同一子代理复用原 tag），bridge 自动激活 subagent；对用户只 `tba lead report --text \"<一句结论>\"`。Run tba agent-map before dispatch; assign by advice & sub-agent relevance. {}\n",
         LEAD_STATE_RULE
     ));
     s
@@ -4938,7 +5420,7 @@ pub fn subagent_brief(
 fn subagent_workflow_text(exe: &str, task_id: &str) -> String {
     format!(
         r##"## 你的职责（短协议）
-0. 本任务 tag aN 与 task_id `{id}` 已写在简报头；bridge 已直接激活你（原子派活），`DISPATCH aN <task_id>` 只是日志回执，别再回头拼回执或调 subagent。
+0. 本任务 tag aN 与 task_id `{id}` 已写在简报头；bridge 已直接激活你（原子派活），别再回头拼派活回执或调 subagent。
 1. 只改完成这个任务必须改的，遵循项目编码纪律（见上方上下文）。
 2. 不写详情文件，不调任何 report 类命令（`{exe} ask --done --text` / `{exe} lead report` / status-report 查询）；bridge 会把你的最终答复自动写回任务备注并改状态。不写评论。
 3. `{exe} ask` 的目标支持用 aN 代替 task_id（走 data/tag-map.json，不依赖 claim）。项目记忆（踩坑/决策）写云端用 `{exe} memory --project <id> --append "..." --section 踩坑`；别写本地 note.md，`tba mem` 只是任务状态。
@@ -6339,13 +6821,13 @@ fn workflow_text_zh(
         };
         // 用户派的活直接建任务；tag 由主代理分配 aN，绝不走已取消的 start/claim。
         s.push_str(&format!(
-            "1. 有用户派的活：`{exe} task sub --tag aN --title \"{}\" --text \"{}\"` 建任务（新子代理省略 --tag，tba 分配递增 aN 并跳过旧会话 tag），bridge 自动激活 subagent；stdout 的 `DISPATCH aN <task_id>` 只作日志回执。别再领队列。\n",
+            "1. 有用户派的活：调 `tba_dispatch({{tag:\"aN\",title:\"{}\",brief:\"{}\"}})` 建任务并激活 subagent（续派复用原 tag）。别再领队列。\n",
             d.title.replace('"', "'"), text_src
         ));
     } else {
         // 默认常驻监听：列未完成 + 接新活都走 tba sub；用户回 9 由 tba 汇总未完成任务。
         s.push_str(&format!(
-            "1. 没有现成任务：`{exe} task list --project {project_id}` 查「{0}」列未完成任务；派活跑 `{exe} task sub --tag aN --text \"简报\"`（新子代理省略 --tag，tba 分配递增 aN 并跳过旧会话 tag），bridge 自动激活 subagent，stdout 的 `DISPATCH aN <task_id>` 只作日志回执。Run tba agent-map before dispatch; assign by advice & sub-agent relevance. `tba sub` 常驻监听并接用户新派活。用户回 9 = 汇总所有未完成任务（tba 列 task_id + 标题，状态转「{1}」），按汇总继续；不要自己 claim/take，也不许自编任务。\n",
+            "1. 没有现成任务：`{exe} task list --project {project_id}` 查「{0}」列未完成任务；派活调 `tba_dispatch({{tag,title,brief}})`（tag 用 aN，续派复用原 tag），bridge 自动激活 subagent。Run tba agent-map before dispatch; assign by advice & sub-agent relevance. `tba sub` 常驻监听并接用户新派活。用户回 9 = 汇总所有未完成任务（tba 列 task_id + 标题，状态转「{1}」），按汇总继续；不要自己 claim/take，也不许自编任务。\n",
             cfg.tasklist_queue, STAGE_DOING
         ));
     }
@@ -6886,8 +7368,8 @@ const ULTRACAVE_BODY: &str = "中文回复\n";
 // 只放文案；begin/end 标记与版本指纹由生成器包在外面。
 // 新子代理省略 --tag：tba 自动分配递增 aN 并跳过其它 session 的旧 tag。
 // 老入口块靠这个哨兵触发一次刷新（版本不变也要生效）。
-const ENTRY_TAG_SENTINEL: &str = "No code read/edit or non-tba commands";
-const ENTRY_BODY: &str = r#"If tba sub = call serve_start(), end turn. Delegate all to subagents; lead coordinates, closes, reports only. No code read/edit or non-tba commands. tba on PATH, skip exe search, websearch if unsure. If doubt, choices, irreversible acts, ask user via tba ask -q "...". Start options at 3; 1,2 reserved for system. New subagent: tba task sub --text "brief" (no --tag; tba assigns aN; --tag aN only to resume). No manual calls, no detail files. Run tba agent-map pre-dispatch, assign by relevance. Fix trivial issues in lead. Report: tba lead report --text "one-sentence conclusion" Subagent: Final answer <120 chars, conclusion only, send to lead."#;
+const ENTRY_TAG_SENTINEL: &str = "do NOT call send_message";
+const ENTRY_BODY: &str = r#"Delegate all to subagents; lead coordinates, closes, reports only. No code read/edit or non-tba commands. tba on PATH, skip exe search, websearch if unsure. If doubt, choices, irreversible acts, ask user via tba ask -q "...". Start options at 3; 1,2 reserved for system. New subagent: call tba_dispatch({tag,title,brief}) with aN tag; reuse the same tag to resume. No manual calls, no detail files. Before dispatch, run `tba agent-map` and assign by relevance. Short-answer tasks: narrow grep to batched read to stop at 3 anchors. TBA caps are not DSH skills: use tba cap NAME or source. Fix trivial issues in lead. Lead: last answer ≤200 chars. Subagent: do NOT call send_message or any report tool; your ONLY message to lead is the final answer, keep it as brief as possible."#;
 
 fn ensure_entry_at(dir: &std::path::Path, _cmd: &str) -> Option<std::path::PathBuf> {
     let path = dir.join("AGENTS.md");
@@ -7400,7 +7882,7 @@ pub mod tests {
     }
 
     pub(crate) fn tmp_store(tag: &str) -> Store {
-        let root = std::env::temp_dir().join(format!("tba-test-{tag}"));
+        let root = std::env::temp_dir().join(format!("tba-test-{tag}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).unwrap();
         Store { root }
@@ -7550,6 +8032,140 @@ pub mod tests {
         });
         listener
     }
+
+    // lead_finalize_peers 会走 finish -> Ctx::new（要 token + MCP）。用一个本地
+    // 极简 JSON-RPC stub 顶住：initialize / tools/list 给几个必要工具，tools/call
+    // 一律回成功。这样测的是真函数，不是重写的判定逻辑。
+    pub(crate) fn test_mcp_stub_notes(store: &Store) -> (std::net::TcpListener, std::sync::Arc<std::sync::Mutex<Vec<String>>>) {
+        let _ = store;
+        use std::io::{Read, Write};
+        use std::sync::{Arc, Mutex};
+        use std::net::TcpListener;
+        let notes: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let seen = notes.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let mut cfg = store.load_config();
+        cfg.mcp_url = url;
+        cfg.access_token = Some("test".into());
+        store.save_config(&cfg).unwrap();
+        // 工具名用真实 MCP 的规范名，直接写进 tool_overrides 固定住角色，
+        // 不依赖自动识别规则（规则会随版本变，测试不该跟着晃）。
+        let mut cfg2 = store.load_config();
+        for (role, tool) in [
+            ("get_project", "project_get"),
+            ("list_taskflows", "taskflow_list"),
+            ("list_stages", "taskflowstatus_list"),
+            ("create_stage", "taskflowstatus_create"),
+            ("move_task", "task_update_stage"),
+            ("create_task", "task_create"),
+            ("update_task", "task_update"),
+            ("list_tasks", "task_query"),
+            ("get_task", "task_get"),
+            ("move_to_list", "task_move_to_list"),
+        ] {
+            cfg2.tool_overrides
+                .insert(role.into(), tool.into());
+        }
+        store.save_config(&cfg2).unwrap();
+        let tools = serde_json::json!([
+            {"name":"project_get","description":"get project","inputSchema":{"type":"object","properties":{}}},
+            {"name":"taskflow_list","description":"list taskflows","inputSchema":{"type":"object","properties":{}}},
+            {"name":"taskflowstatus_list","description":"list task stages","inputSchema":{"type":"object","properties":{}}},
+            {"name":"taskflowstatus_create","description":"create task stage","inputSchema":{"type":"object","properties":{}}},
+            {"name":"task_create","description":"create task","inputSchema":{"type":"object","properties":{}}},
+            {"name":"task_update","description":"update task","inputSchema":{"type":"object","properties":{}}},
+            {"name":"task_query","description":"query task","inputSchema":{"type":"object","properties":{}}},
+            {"name":"task_get","description":"get task","inputSchema":{"type":"object","properties":{}}},
+            {"name":"task_update_stage","description":"move task stage","inputSchema":{"type":"object","properties":{}}},
+            {"name":"task_update_parent","description":"update task parent","inputSchema":{"type":"object","properties":{}}},
+            {"name":"project-task-list-query","description":"query task lists","inputSchema":{"type":"object","properties":{}}},
+            {"name":"task_move_to_list","description":"move task to list","inputSchema":{"type":"object","properties":{}}}
+        ]);
+        let listener2 = listener.try_clone().unwrap();
+        std::thread::spawn(move || {
+            for stream in listener2.incoming() {
+                let Ok(mut s) = stream else { break };
+                // 按 Content-Length 读完整请求体（一次 read 可能只读到半截）。
+                let mut raw: Vec<u8> = Vec::new();
+                let mut buf = [0u8; 4096];
+                let (head_end, body_len) = loop {
+                    let n = match s.read(&mut buf) { Ok(0) | Err(_) => break (0, 0), Ok(n) => n };
+                    raw.extend_from_slice(&buf[..n]);
+                    if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                        let head = String::from_utf8_lossy(&raw[..pos]);
+                        let len = head.lines()
+                            .find_map(|l| l.strip_prefix("Content-Length:").or_else(|| l.strip_prefix("content-length:")))
+                            .and_then(|v| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if raw.len() >= pos + 4 + len { break (pos + 4, len); }
+                    }
+                };
+                if head_end == 0 { continue; }
+                let req: serde_json::Value =
+                    serde_json::from_slice(&raw[head_end..head_end + body_len]).unwrap_or(serde_json::Value::Null);
+                let method = req.get("method").and_then(|m| m.as_str()).unwrap_or("");
+                let id = req.get("id").cloned().unwrap_or(serde_json::Value::Null);
+                let result = match method {
+                    "initialize" => serde_json::json!({"protocolVersion":"2025-03-26","capabilities":{},"serverInfo":{"name":"stub","version":"0"}}),
+                    "tools/list" => serde_json::json!({"tools": tools}),
+                    "tools/call" => {
+                        let name = req.pointer("/params/name").and_then(|v| v.as_str()).unwrap_or("");
+                        if name == "task_update" {
+                            if let Some(note) = req.pointer("/params/arguments/note").and_then(|v| v.as_str()) {
+                                seen.lock().unwrap().push(note.to_string());
+                            }
+                        }
+                        let payload = match name {
+                            "project_get" => serde_json::json!({"id":"p-test","taskflowId":"tf-test"}),
+                            "taskflowstatus_list" => serde_json::json!([
+                                {"id":"s-todo","name":"未完成","kind":"start"},
+                                {"id":"s-doing","name":"进行中","kind":"unset"},
+                                {"id":"s-wait","name":"待回复","kind":"unset"},
+                                {"id":"s-done","name":"已解决","kind":"unset"},
+                                {"id":"s-closed","name":"已完成","kind":"end"},
+                                {"id":"s-skill","name":"skill","kind":"end"},
+                                {"id":"s-mem","name":"mem","kind":"end"}
+                            ]),
+                            "task_create" => {
+                                static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+                                let n = N.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                                serde_json::json!({"id": format!("task-stub-{n}")})
+                            },
+                            "project-task-list-query" => serde_json::json!([
+                                {"id":"l-done","name":"已解决"},
+                                {"id":"l-closed","name":"已完成"}
+                            ]),
+                            "task_query" => {
+                                let body: serde_json::Value = serde_json::from_slice(&raw[head_end..head_end + body_len]).unwrap_or(serde_json::Value::Null);
+                                let tql = body.pointer("/params/arguments/tql").and_then(|v| v.as_str()).unwrap_or("");
+                                if tql.contains("isArchived = false") {
+                                    serde_json::json!({
+                                        "result":[
+                                            {"id":"t-claimless-done","name":"无claim已解决","taskflowstatusId":"s-done","stageId":"l-done","created":"2026-11-22T00:00:00Z"},
+                                            {"id":"t-known-done","name":"本地有claim","taskflowstatusId":"s-done","stageId":"l-done","created":"2026-11-22T00:00:01Z"},
+                                            {"id":"t-claimless-skill","name":"无claim skill","taskflowstatusId":"s-skill","stageId":"l-done","created":"2026-11-22T00:00:02Z"},
+                                            {"id":"t-claimless-mem","name":"无claim mem","taskflowstatusId":"s-mem","stageId":"l-done","created":"2026-11-22T00:00:03Z"}
+                                        ],
+                                        "nextPageToken":""
+                                    })
+                                } else {
+                                    serde_json::json!({"result":[],"nextPageToken":""})
+                                }
+                            },
+                            _ => serde_json::json!({}),
+                        };
+                        serde_json::json!({"content":[{"type":"text","text":payload.to_string()}]})
+                    }
+                    _ => serde_json::json!({}),
+                };
+                let res = serde_json::json!({"jsonrpc":"2.0","id":id,"result":result}).to_string();
+                let _ = s.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}", res.len(), res).as_bytes());
+            }
+        });
+        (listener, notes)
+    }
+
 
     // 造一条 lead / 子代理 claim。stage 用阶段名（测试里也接受旧 running/waiting/done 字面量）；
     // agent 相同视为同会话，不同视为别的会话。
@@ -7996,12 +8612,28 @@ pub mod tests {
 
         let r = start(&store, "p-test", "a1: 静默收尾", "", "s-ask-silent").unwrap();
         let cid = &r.claim.claim_id;
-        let c = ask_with_report(&store, cid, DONE_QUESTION, Some("交付报告正文"), false).unwrap();
+        let c = ask_with_report(&store, cid, DONE_QUESTION, Some("交付报告正文"), None, false).unwrap();
         assert_eq!(c.stage_to, STAGE_DONE, "静默 ask 仍该转已解决");
         assert_eq!(c.last_note, "交付报告正文", "静默 ask 仍该写报告");
         // 没发邮件：不该留下邮件水位。
         assert_eq!(store.task_state(&c.task_id).map(|s| s.uid).unwrap_or(0), 0, "静默 ask 不该记邮件水位");
 
+        lead_test_restore(env);
+    }
+
+    // 子代理最终答复回写：用量行必须跟报告一起进任务备注，lead 任务不在此路径写备注。
+    #[test]
+    fn ask_done_writes_subagent_usage_line_into_note() {
+        let _lock = LEAD_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let store = tmp_store("ask-sub-usage-note");
+        let (_listener, notes) = test_mcp_stub_notes(&store);
+        let env = lead_test_in_dir(&store, "s-sub-usage");
+        let r = start(&store, "p-test", "a2: 用量回写", "", "s-sub-usage").unwrap();
+        let usage = "用量 3K tok ￥0.0045/0.06积分";
+        let c = ask_with_report(&store, &r.claim.claim_id, DONE_QUESTION, Some("交付报告正文"), Some(usage), false).unwrap();
+        assert_eq!(c.stage_to, STAGE_DONE);
+        let notes = notes.lock().unwrap();
+        assert!(notes.iter().any(|n| n == &format!("交付报告正文\n{usage}")), "备注必须含报告+用量: {notes:?}");
         lead_test_restore(env);
     }
 
@@ -8574,7 +9206,7 @@ pub mod tests {
             "`tba sub`",
             "用户回 9",
             "lead report --text",
-            "DISPATCH aN",
+            "tba_dispatch",
             "ask <task_id>",
             "wait <task_id>",
             "done <task_id>",
@@ -8615,9 +9247,9 @@ pub mod tests {
         let d = draft_for_mode(&store, "# 草稿标题\n正文", CopyMode::ThisTask);
         // 带草稿时走 task new 登记，且不许去队列领。
         let wf = workflow_text("tba", "p-1", &cfg, d.as_ref(), None, false);
-        assert!(wf.contains("task sub --tag aN --title"), "该走 task new");
-        assert!(wf.contains("--text"), "正文该进 --text");
-        assert!(wf.contains("task sub --tag aN"), "缺短协议派活命令");
+        assert!(wf.contains("tba_dispatch({tag:\"aN\",title:\"草稿标题\",brief:"), "该走 tba_dispatch");
+        assert!(wf.contains("正文"), "正文该进 brief");
+        assert!(!wf.contains("task sub --tag aN"), "不该再用命令行派活");
         assert!(!wf.contains("start --project"), "start 已取消");
         assert!(
             !wf.contains("claim --project") && !wf.contains("take <"),
@@ -8721,7 +9353,7 @@ pub mod tests {
         assert!(!out.contains("旧版说法"), "旧文案不该残留");
         assert!(out.contains("用户手写，不许动"), "用户内容不该被覆盖");
         assert_eq!(out.matches(BEGIN_MARK).count(), 1, "合并块不能重复");
-        assert_eq!(out.matches("If tba sub = call serve_start(), end turn.").count(), 1, "刷新后英文块该唯一");
+        assert_eq!(out.matches("Delegate all to subagents; lead coordinates, closes, reports only.").count(), 1, "刷新后英文块该唯一");
         for mark in LEGACY_MARKS {
             assert_eq!(out.matches(mark).count(), 0, "旧分块标记不该残留: {mark}");
         }
@@ -8738,13 +9370,13 @@ pub mod tests {
         assert!(!s.contains("**lead** 不自己写"), "入口不该再有 lead 派活段: {s}");
         assert!(!s.contains("无 claim 不许派"), "入口不该再有派活规则: {s}");
         assert!(!s.contains("收到用户回复自己判断分派"), "入口不该再有回复分派规则: {s}");
-        assert!(s.contains("If tba sub = call serve_start(), end turn."), "缺 serve_start 简述: {s}");
+        assert!(s.contains("Delegate all to subagents; lead coordinates, closes, reports only."), "缺 serve_start 简述: {s}");
         assert!(s.contains("Delegate all to subagents"), "缺全派规则: {s}");
         // 三句英文规则必须在 lead/subagent 短协议段里（系统提示词生成器）。
         assert!(s.contains("Fix trivial issues in lead."), "缺英文规则「直接修小 bug」: {s}");
         assert!(s.contains("ask user via tba ask -q \"...\". Start options at 3; 1,2 reserved for system."), "缺英文规则「ask -q 短指令」: {s}");
         assert!(!s.contains("use tba ask <aN>"), "旧的带 aN ask 指令还在: {s}");
-        assert!(s.contains("one-sentence conclusion"), "缺英文规则「lead report 汇报」: {s}");
+        assert!(s.contains("Lead: last answer ≤200 chars."), "缺英文规则「lead 结论长度」: {s}");
         assert!(!s.contains("用户回 1=已完成"), "入口不该再有回 1 状态规则: {s}");
         assert!(!s.contains("普通 `ask -q`=待回复"), "入口不该再有 ask 状态规则: {s}");
     }
@@ -8811,14 +9443,16 @@ pub mod tests {
         let p = ensure_entry_at(&dir, "tba").expect("生成初始 AGENTS.md");
         let generated = std::fs::read_to_string(&p).unwrap();
         assert!(generated.starts_with(BEGIN_MARK), "begin 该在最前面: {generated}");
-        assert_eq!(generated.matches("If tba sub = call serve_start(), end turn.").count(), 1, "英文块不该重复");
+        assert_eq!(generated.matches("Delegate all to subagents; lead coordinates, closes, reports only.").count(), 1, "英文块不该重复");
+        assert!(generated.contains("tba_dispatch({tag,title,brief})"), "入口块该写原生派活工具");
+        assert!(!generated.contains("tba task sub --text"), "入口块不该再有命令行派活");
         let b = generated.find(BEGIN_MARK).expect("缺 begin");
         let e = generated.find(END_MARK).expect("缺 end");
         assert!(b < e, "begin 该在 end 之前");
         assert_eq!(generated.matches(BEGIN_MARK).count(), 1, "begin 应唯一");
         assert_eq!(generated.matches(END_MARK).count(), 1, "end 应唯一");
         let inside = &generated[b..e];
-        for text in ["If tba sub = call serve_start(), end turn.", "中文回复"] {
+        for text in ["Delegate all to subagents; lead coordinates, closes, reports only.", "中文回复"] {
             assert!(inside.contains(text), "生成文案 {text} 该在 begin/end 内");
         }
 
@@ -8898,7 +9532,7 @@ pub mod tests {
         for mark in LEGACY_MARKS {
             assert_eq!(s.matches(mark).count(), 0, "旧分块标记不该残留: {mark}");
         }
-        assert!(s.contains("If tba sub = call serve_start(), end turn."), "入口文案该刷成最新");
+        assert!(s.contains("Delegate all to subagents; lead coordinates, closes, reports only."), "入口文案该刷成最新");
         assert!(!s.contains("**lead** 不自己写"), "入口块不该再有旧派活文案");
         assert!(!s.contains("**Lead 瘦身**"), "入口不该再有 Lead 瘦身段: {s}");
         assert!(!s.contains("REPORT=<path>"), "入口不该再有旧 path 回执: {s}");
@@ -8988,7 +9622,7 @@ pub mod tests {
         let p = ensure_entry_at(&dir, "tba").expect("空目录该生成 AGENTS.md");
         let s = std::fs::read_to_string(&p).unwrap();
         assert_eq!(s.matches(BEGIN_MARK).count(), 1, "缺合并块标记");
-        for rule in ["If tba sub = call serve_start(), end turn.", "中文回复"] {
+        for rule in ["Delegate all to subagents; lead coordinates, closes, reports only.", "中文回复"] {
             assert!(s.contains(rule), "合并块缺内容: {rule}");
         }
 
@@ -9040,7 +9674,7 @@ pub mod tests {
             "缺 git create 的老入口必须重写"
         );
         let s = std::fs::read_to_string(&p).unwrap();
-        assert!(s.contains("If tba sub = call serve_start(), end turn."), "入口该刷成新文案");
+        assert!(s.contains("Delegate all to subagents; lead coordinates, closes, reports only."), "入口该刷成新文案");
         assert!(!s.contains("`doctor` / `git main -m`"), "旧通用能力名单不该残留");
         assert!(!s.contains("git create"), "入口不该再有旧 git create 名单");
         assert_eq!(s.matches(BEGIN_MARK).count(), 1, "重写不能重复追加合并块");
@@ -9097,7 +9731,7 @@ pub mod tests {
     #[test]
     fn dispatch_advice_english_sentence_present() {
         const EN: &str = "Run tba agent-map before dispatch; assign by advice & sub-agent relevance";
-        const ENTRY_EN: &str = "Run tba agent-map pre-dispatch, assign by relevance";
+        const ENTRY_EN: &str = "Before dispatch, run `tba agent-map` and assign by relevance";
 
         // 子代理简报（派活一步到位 template）
         let store = tmp_store("dispatch-advice-brief");
@@ -9206,8 +9840,9 @@ pub mod tests {
         assert!(!entry.contains("只写备注+改状态"), "入口块不该再有旧汇报口径: {entry}");
         assert!(!entry.contains("转待回复"), "入口块不该再有 -q 转待回复长句: {entry}");
         assert!(entry.contains("Delegate all to subagents"), "入口块缺 lead 派活英文句: {entry}");
-        assert!(entry.contains("Report: tba lead report --text \"one-sentence conclusion\""), "入口块缺 lead report 英文句: {entry}");
-        assert!(entry.contains("Subagent: Final answer <120 chars, conclusion only, send to lead."), "入口块缺 subagent 结论规则: {entry}");
+        assert!(entry.contains("Lead: last answer ≤200 chars."), "入口块缺 lead 结论长度句: {entry}");
+        assert!(entry.contains("Subagent: do NOT call send_message or any report tool; your ONLY message to lead is the final answer, keep it as brief as possible."), "入口块缺 subagent 结论规则: {entry}");
+        assert!(!entry.contains("conclusion only, send to lead."), "入口块仍要求 send_message: {entry}");
         assert!(!entry.contains("status <aN>") && !entry.contains("report <aN>"), "入口块仍让 lead 用 status/report 取结论: {entry}");
         assert!(entry.contains("ask user via tba ask -q \"...\". Start options at 3; 1,2 reserved for system."), "入口块缺 ask -q 英文句: {entry}");
         for stale in ["发邮件", "不发邮件", "不寄邮件", "才寄邮件", "发信", "不发信"] { assert!(!entry.contains(stale), "入口块不该出现旧渠道措辞「{stale}」: {entry}"); }
@@ -9272,7 +9907,7 @@ pub mod tests {
         };
         let t = subagent_brief(&store, &claim, "", &[]);
         assert!(
-            t.contains("task sub --text") && t.contains("省略 --tag") && t.contains("bridge 自动激活 subagent"),
+            t.contains("tba_dispatch({tag,title,brief})") && t.contains("续派同一子代理复用原 tag") && t.contains("bridge 自动激活 subagent"),
             "简报缺一行指路: {t}"
         );
         // 收尾指引整段不许再回来（重复规则 = 每次派活重付一遍）。
@@ -9457,7 +10092,7 @@ pub mod tests {
         for stale in ["旧入口", "旧纪律", "旧风格"] {
             assert!(!s.contains(stale), "旧正文不该残留: {stale}");
         }
-        for text in ["If tba sub = call serve_start(), end turn.", "中文回复"] {
+        for text in ["Delegate all to subagents; lead coordinates, closes, reports only.", "中文回复"] {
             assert!(s.contains(text), "合并块缺段落: {text}");
         }
         assert!(s.contains("# 用户说明"), "用户正文不该丢");
@@ -9872,6 +10507,32 @@ pub mod tests {
     }
 
     #[test]
+    fn wake_payload_ask_keeps_full_multiline_question() {
+        let store = tmp_store("wake-payload-ask-full");
+        let q = "已解决，请确认：\n\n1 = 确认\n2 = 继续\n3+ = 有问题";
+        let p = wake_payload("sess-1", &store.root, "t-ask", q, "ask", "mortis-task", None);
+        assert_eq!(p["text"], strip_reply_noise(q), "ask 的问题整段送达，不能只取首行摘要");
+        assert!(p["text"].as_str().unwrap().contains("3+ = 有问题"));
+        let r = wake_payload("sess-1", &store.root, "t-reply", q, "reply", "reply", None);
+        assert!(r["text"].as_str().unwrap().chars().count() < q.chars().count(),
+            "普通回复仍走首行摘要");
+    }
+
+    #[test]
+    fn wake_payload_carries_ask_by() {
+        let store = tmp_store("wake-payload-ask-by");
+        let mut c = fake_waiting("t-askby", "2026-01-01T00:00:00+08:00");
+        c.task_name = "a3: 子任务".into();
+        store.append_claim(&c).unwrap();
+        store.update_task_state("t-askby", |s| {
+            s.tag = "a3".to_string();
+            s.ask_by = "subagent:a3".to_string();
+        }).unwrap();
+        let p = wake_payload("sess-1", &store.root, "t-askby", "继续", "reply", "reply", None);
+        assert_eq!(p["askBy"], "subagent:a3");
+    }
+
+    #[test]
     fn dispatch_payload_has_no_brief_body() {
         let p = dispatch_payload("sess-1", " a6 ", "t-1", "测试标题");
         assert_eq!(p["sessionId"], "sess-1");
@@ -9940,6 +10601,7 @@ pub mod tests {
         >,
         titles: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
         parents: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+        notes: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
     }
     impl BoardState {
         fn pair(&self, id: &str) -> (String, String) {
@@ -9977,6 +10639,20 @@ pub mod tests {
                 .get(id)
                 .cloned()
                 .unwrap_or_default()
+        }
+        fn note(&self, id: &str) -> String {
+            self.notes
+                .lock()
+                .unwrap()
+                .get(id)
+                .cloned()
+                .unwrap_or_default()
+        }
+        fn set_note(&self, id: &str, note: &str) {
+            self.notes
+                .lock()
+                .unwrap()
+                .insert(id.to_string(), note.to_string());
         }
         fn set_parent(&self, id: &str, parent: &str) {
             self.parents
@@ -10056,6 +10732,9 @@ pub mod tests {
                 std::collections::HashMap::new(),
             )),
             parents: std::sync::Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            notes: std::sync::Arc::new(std::sync::Mutex::new(
                 std::collections::HashMap::new(),
             )),
         };
@@ -10223,8 +10902,12 @@ pub mod tests {
                         "task_update" => {
                             let task_id = get_s(&args, &["taskId", "id"]);
                             let content = get_s(&args, &["content", "name", "title"]);
+                            let note = get_s(&args, &["note"]);
                             if !task_id.is_empty() && !content.is_empty() {
                                 board.set_title(&task_id, &content);
+                            }
+                            if !task_id.is_empty() && !note.is_empty() {
+                                board.set_note(&task_id, &note);
                             }
                             serde_json::json!({})
                         }
@@ -10432,9 +11115,9 @@ pub mod tests {
     }
 
     // 旧 tag 绑在别的 session：照样沿用同一 task_id（同 tag 不产重复子任务），
-    // 只把父迁到当前 lead、绑定 session 改成当前会话、brief 覆盖刷新。
+    // 别的会话用过 a1 不占用本会话 a1：必须新建任务并写本会话绑定。
     #[test]
-    fn task_new_reuses_tag_across_sessions_and_reparents_to_current_lead() {
+    fn task_new_does_not_reuse_other_session_tag() {
         let _lock = LEAD_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let store = tmp_store("tasknew-reuse-cross-session");
         let (listener, board) = test_lead_board_stub(&store);
@@ -10443,6 +11126,7 @@ pub mod tests {
         let (lead_id, _) = bind_lead_task_id(&store, "p-test").unwrap();
 
         // 模拟旧会话遗留：a1 已绑任务且挂在旧 lead 下，brief 也是旧内容。
+        board.set("task-stale-other", STAGE_DONE, STAGE_DONE);
         board.set_parent("task-stale-other", "lead-old");
         write_local_brief("task-stale-other", "旧简报正文").unwrap();
         store.set_tag_binding("a1", "task-stale-other", "old-session", "p-test").unwrap();
@@ -10450,15 +11134,43 @@ pub mod tests {
 
         let r = task_new(&store, "p-test", "续派同一子代理", "新简报正文", "a1").unwrap();
 
-        assert_eq!(r.task_id, "task-stale-other", "跨会话也应沿用已绑定 task_id");
-        assert_eq!(board.count(), before, "同 tag 不该新建第二条任务");
-        assert_eq!(board.parent(&r.task_id), lead_id, "父任务应迁移到当前 lead");
-        let b = store.tag_binding("a1").unwrap();
-        assert_eq!(b.task_id, r.task_id, "tag 绑定 task_id 不该变");
-        assert_eq!(b.session_id, "session-current-reuse", "绑定 session 应更新到当前会话");
+        assert_ne!(r.task_id, "task-stale-other", "不能跨会话复用同一 aN");
+        assert_eq!(board.count(), before + 1, "本会话应新建自己的子任务");
+        assert_eq!(board.parent(&r.task_id), lead_id, "新任务挂在当前会话 lead 下");
+        let b = store.tag_binding_for_session("a1", "session-current-reuse").unwrap();
+        assert_eq!(b.task_id, r.task_id, "本会话绑定到新任务");
+        assert_eq!(b.session_id, "session-current-reuse");
+        let old = store.tag_binding_for_session("a1", "old-session").unwrap();
+        assert_eq!(old.task_id, "task-stale-other", "旧会话绑定不应被改写");
         let brief = std::fs::read_to_string(brief_path(&r.task_id)).unwrap();
-        assert!(brief.contains("新简报正文"), "brief 应刷新为新内容: {brief}");
+        assert!(brief.contains("新简报正文"), "brief 应写新内容: {brief}");
         assert!(!brief.contains("旧简报正文"), "brief 不该残留旧内容: {brief}");
+        assert_eq!(board.pair(&r.task_id).0, STAGE_DOING, "新建子任务应为进行中");
+
+        drop(listener);
+        restore_dsh_session(prev_sid);
+        lead_test_restore(env);
+    }
+
+    // tba_dispatch 透传的 sid 必须压过 listener 自己的 env sid。
+    #[test]
+    fn task_new_for_session_binds_caller_not_listener() {
+        let _lock = LEAD_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let store = tmp_store("tasknew-explicit-session");
+        let (listener, board) = test_lead_board_stub(&store);
+        let env = lead_test_in_dir(&store, "s-explicit-listener");
+        let prev_sid = set_dsh_session("session-listener");
+        let (listener_lead, _) = bind_lead_task_id(&store, "p-test").unwrap();
+
+        let r = task_new_for_session(
+            &store, "p-test", "显式会话派活", "简报正文", "a3", Some("session-caller"),
+        ).unwrap();
+        let caller_lead = lead_task_id_for_session(&store, "p-test", "session-caller")
+            .expect("应为发起会话建 lead 绑定");
+        assert_ne!(caller_lead, listener_lead, "不能复用 listener 会话的 lead");
+        assert_eq!(board.parent(&r.task_id), caller_lead, "子任务应挂发起会话 lead");
+        assert!(board.note(&r.task_id).contains("简报正文"), "Teambition 备注应同步简报");
+        assert_eq!(store.tag_binding_for_session("a3", "session-caller").unwrap().session_id, "session-caller");
 
         drop(listener);
         restore_dsh_session(prev_sid);
@@ -10476,12 +11188,90 @@ pub mod tests {
         store.set_tag_binding("a2", "task-old-2", "other-2", "p-test").unwrap();
         store.set_tag_binding("a3", "task-mine", "tag-owner", "p-test").unwrap();
         store.set_tag_binding("a4", "task-old-4", "other-4", "p-test").unwrap();
-        assert_eq!(next_agent_tag(&store), "a1", "本会话没用过 a1，旧会话的 a1 不占用");
+        assert_eq!(next_agent_tag(&store).unwrap(), "a1", "本会话没用过 a1，旧会话的 a1 不占用");
 
         store.set_tag_binding("a1", "task-mine-1", "session-tag-owner", "p-test").unwrap();
-        assert_eq!(next_agent_tag(&store), "a2", "本会话已用 a1（带 session- 前缀也认），下一个 a2");
+        assert_eq!(next_agent_tag(&store).unwrap(), "a2", "本会话已用 a1（带 session- 前缀也认），下一个 a2");
 
         restore_dsh_session(prev_sid);
+    }
+
+    // 两个会话各有一个 a1：tag-map 键含 owner，查询/续派只认本会话。
+    #[test]
+    fn same_aN_is_isolated_between_sessions() {
+        let _lock = LEAD_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let store = tmp_store("tag-isolation-two-sessions");
+        let prev_sid = set_dsh_session("session-b");
+        store.set_tag_binding("a1", "task-a", "session-a", "p-test").unwrap();
+        store.set_tag_binding("a1", "task-b", "session-b", "p-test").unwrap();
+        assert_eq!(
+            task_id_for_agent_tag_for_session(&store, "a1", "session-a").as_deref(),
+            Some("task-a"),
+        );
+        assert_eq!(
+            task_id_for_agent_tag_for_session(&store, "a1", "session-b").as_deref(),
+            Some("task-b"),
+        );
+        assert_eq!(task_id_for_agent_tag(&store, "a1").as_deref(), Some("task-b"));
+        assert_eq!(next_agent_tag(&store).unwrap(), "a2");
+        assert_eq!(
+            store.tag_binding_for_session("a1", "session-a").unwrap().task_id,
+            "task-a",
+        );
+        restore_dsh_session(prev_sid);
+    }
+
+    // 子任务终答回灌必须按 task 所属 owner 唤醒，且禁止 bridge 回退到别的 root。
+    #[test]
+    fn child_reply_wakes_task_owner_not_current_session() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let _lock = LEAD_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let store = tmp_store("child-reply-owner-wake");
+        store.set_tag_binding("a2", "task-owned", "session-owner", "p-test").unwrap();
+        let binding = store.tag_binding_for_session("a2", "session-owner").unwrap();
+        let prev_sid = set_dsh_session("session-current");
+        let prev_url = std::env::var("DSH_WEB_URL").ok();
+        let prev_token = std::env::var("TBA_BRIDGE_TOKEN").ok();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        std::env::set_var("DSH_WEB_URL", &url);
+        std::env::set_var("TBA_BRIDGE_TOKEN", "test-token");
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let _ = stream.set_read_timeout(Some(std::time::Duration::from_secs(2)));
+            let mut raw = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let header_end = loop {
+                let n = stream.read(&mut chunk).unwrap_or(0);
+                if n == 0 { break raw.len(); }
+                raw.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let head = String::from_utf8_lossy(&raw[..header_end]).to_ascii_lowercase();
+            let need = head.lines().find_map(|line| {
+                line.strip_prefix("content-length:").and_then(|v| v.trim().parse::<usize>().ok())
+            }).unwrap_or(0);
+            while raw.len() < header_end + need {
+                let n = stream.read(&mut chunk).unwrap_or(0);
+                if n == 0 { break; }
+                raw.extend_from_slice(&chunk[..n]);
+            }
+            let body = String::from_utf8_lossy(&raw[header_end..]).to_string();
+            let _ = stream.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+            body
+        });
+        notify_child_reply_to_lead(&store, "a2", &binding, "OK Done");
+        let body = server.join().unwrap();
+        assert!(body.contains("\"sessionId\":\"session-owner\""), "按 task owner 唤醒: {body}");
+        assert!(body.contains("\"strictSession\":true"), "终答禁止跨会话回退: {body}");
+        assert!(!body.contains("session-current"), "不得唤醒当前会话: {body}");
+        restore_dsh_session(prev_sid);
+        match prev_url { Some(v) => std::env::set_var("DSH_WEB_URL", v), None => std::env::remove_var("DSH_WEB_URL") }
+        match prev_token { Some(v) => std::env::set_var("TBA_BRIDGE_TOKEN", v), None => std::env::remove_var("TBA_BRIDGE_TOKEN") }
     }
 
     // 自动分配的 aN 撞上旧会话绑定也必须新建任务，并把 task_id/session_id 绑到当前会话。
@@ -10505,8 +11295,10 @@ pub mod tests {
         assert_eq!(b.project_id, "p-test");
         let brief = std::fs::read_to_string(brief_path(&r.task_id)).unwrap();
         assert!(brief.contains("新简报正文"), "brief 应写新内容: {brief}");
+        assert!(board.note(&r.task_id).contains("新简报正文"), "Teambition 备注应同步简报");
+        assert_eq!(board.pair(&r.task_id).0, STAGE_DOING, "新建子任务应为进行中");
 
-        assert_eq!(next_agent_tag(&store), "a2", "同会话第二个子代理从 a2 起");
+        assert_eq!(next_agent_tag(&store).unwrap(), "a2", "同会话第二个子代理从 a2 起");
         let r2 = task_new_fresh(&store, "p-test", "第二个子代理", "简报二", "a2").unwrap();
         assert_ne!(r2.task_id, r.task_id, "第二个子代理应是新任务");
         assert_eq!(board.parent(&r2.task_id), lead_id);
@@ -10515,6 +11307,96 @@ pub mod tests {
         drop(listener);
         restore_dsh_session(prev_sid);
         lead_test_restore(env);
+    }
+
+    #[test]
+    fn next_agent_tag_ignores_child_session_after_ask() {
+        let _lock = LEAD_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let store = tmp_store("next-tag-child-session");
+        let prev_sid = set_dsh_session("session-owner");
+        store.set_tag_binding("a1", "task-a1", "session-owner", "p-test").unwrap();
+        store.set_tag_binding("a2", "task-a2", "session-owner", "p-test").unwrap();
+
+        // 子代理第一次 ask 回填 child session，绝不能让 aN 变回“未用”。
+        store.fill_tag_child_session("task-a2", "child-a2");
+        assert_eq!(next_agent_tag(&store).unwrap(), "a3");
+        store.fill_tag_child_session("task-a1", "child-a1");
+        assert_eq!(next_agent_tag(&store).unwrap(), "a3");
+
+        restore_dsh_session(prev_sid);
+    }
+
+    #[test]
+    fn fill_child_session_if_any_does_not_touch_owner() {
+        let _lock = LEAD_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let store = tmp_store("fill-child-wrapper");
+        let prev_sid = set_dsh_session("child-ask-session");
+        store.set_tag_binding("a2", "task-a2", "owner-session", "p-test").unwrap();
+        fill_child_session_if_any(&store, "task-a2");
+        let b = store.tag_binding_for_session("a2", "owner-session").unwrap();
+        assert_eq!(b.session_id, "owner-session");
+        assert_eq!(b.child_session_id, "child-ask-session");
+        restore_dsh_session(prev_sid);
+    }
+
+    #[test]
+    fn task_new_fresh_bumps_tag_when_active_tag_collides() {
+        let _lock = LEAD_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let store = tmp_store("tasknew-fresh-bump");
+        let (listener, board) = test_lead_board_stub(&store);
+        let env = lead_test_in_dir(&store, "s-tasknew-fresh-bump");
+        let prev_sid = set_dsh_session("session-fresh-bump");
+        let (lead_id, _) = bind_lead_task_id(&store, "p-test").unwrap();
+
+        store.set_tag_binding("a2", "task-a2-active", "session-fresh-bump", "p-test").unwrap();
+        store.update_task_state("task-a2-active", |s| {
+            s.parent = lead_id.clone();
+            s.session = "child-a2".into();
+        }).unwrap();
+
+        let r = task_new_fresh(&store, "p-test", "跳号新子代理", "正文", "a2").unwrap();
+        assert_eq!(r.tag, "a3", "同 lead 下 a2 活动时必须跳到 a3");
+        assert_eq!(r.task_id, store.tag_binding("a3").unwrap().task_id);
+        assert_eq!(board.parent(&r.task_id), lead_id);
+        assert_eq!(store.tag_binding("a2").unwrap().task_id, "task-a2-active");
+
+        drop(listener);
+        restore_dsh_session(prev_sid);
+        lead_test_restore(env);
+    }
+
+    #[test]
+    fn task_new_explicit_tag_preserves_child_session() {
+        let _lock = LEAD_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let store = tmp_store("tasknew-explicit-child");
+        let (listener, _board) = test_lead_board_stub(&store);
+        let env = lead_test_in_dir(&store, "s-tasknew-explicit-child");
+        let prev_sid = set_dsh_session("session-explicit-reuse");
+        let _ = bind_lead_task_id(&store, "p-test").unwrap();
+
+        store.set_tag_binding("a2", "task-old", "session-explicit-reuse", "p-test").unwrap();
+        store.fill_tag_child_session("task-old", "child-old");
+        let r = task_new(&store, "p-test", "续派同一子代理", "新简报", "a2").unwrap();
+        assert_eq!(r.task_id, "task-old");
+        let b = store.tag_binding("a2").unwrap();
+        assert_eq!(b.session_id, "session-explicit-reuse");
+        assert_eq!(b.child_session_id, "child-old");
+
+        drop(listener);
+        restore_dsh_session(prev_sid);
+        lead_test_restore(env);
+    }
+
+    #[test]
+    fn next_agent_tag_errors_when_all_tags_exhausted() {
+        let _lock = LEAD_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let store = tmp_store("next-tag-exhausted");
+        let prev_sid = set_dsh_session("session-full");
+        for n in 1..=999 {
+            store.set_tag_binding(&format!("a{n}"), &format!("task-{n}"), "session-full", "p-test").unwrap();
+        }
+        assert!(next_agent_tag(&store).is_err(), "a1..a999 用尽应报错");
+        restore_dsh_session(prev_sid);
     }
 
     // sub 启动路径：历史 lead 带 fin: 标题 + 被批量收尾到终态，normalize 必须把它

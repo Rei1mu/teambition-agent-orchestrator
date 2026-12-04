@@ -1,7 +1,10 @@
-<!-- tba:begin v0.3.4 -->
-If tba sub = call serve_start(), end turn. Delegate all to subagents; lead coordinates, closes, reports only. No code read/edit or non-tba commands. tba on PATH, skip exe search, websearch if unsure. If doubt, choices, irreversible acts, ask user via tba ask -q "...". Start options at 3; 1,2 reserved for system. New subagent: tba task sub --text "brief" (no --tag; tba assigns aN; --tag aN only to resume). No manual calls, no detail files. Run tba agent-map pre-dispatch, assign by relevance. Fix trivial issues in lead. Report: tba lead report --text "one-sentence conclusion" Subagent: Final answer <120 chars, conclusion only, send to lead.
+<!-- tba:begin v0.3.6 -->
+Delegate all to subagents; lead coordinates, closes, reports only. No code read/edit or non-tba commands. tba on PATH, skip exe search, websearch if unsure. If doubt, choices, irreversible acts, ask user via tba ask -q "...". Start options at 3; 1,2 reserved for system. New subagent: call tba_dispatch({tag,title,brief}) with aN tag; reuse the same tag to resume. No manual calls, no detail files. Before dispatch, run `tba agent-map` and assign by relevance. Short-answer tasks: narrow grep to batched read to stop at 3 anchors. TBA caps are not DSH skills: use tba cap NAME or source. Fix trivial issues in lead. Lead: last answer ≤200 chars. Subagent: do NOT call send_message or any report tool; your ONLY message to lead is the final answer: ≤119 chars, conclusion only. End turn — the bridge delivers it automatically.
 中文回复
-<!-- tba:end v0.3.4 -->
+<!-- tba:end v0.3.6 -->
+
+mortis 仓库路径：`D:\dev\koishi-mortis\`（mortis-memory / koishi-plugin / dsh-mortis-bridge）。
+bridge 部署：D:\dev\mcp\dsh-tba-bridge\ → C:\Users\user\tba\presets\dsh-tba-bridge\（link 加载），复制后重启 DSH 生效。
 
 修改 AGENTS.md generator 的任何文案前，必须先把拟改动文案提交给用户审核，得到明确同意后才能改。
 
@@ -38,3 +41,5 @@ Copy-Item D:\dev\mcp\target\release\tbagui.exe C:\Users\user\tba\tbagui.exe -For
 ## 详细流程
 
 看 `docs/流程图.md`。需要时再读，不要一开始就整份加载。
+
+如需 kill 并部署 mortis-memory，部署完成后必须重载（reload）。

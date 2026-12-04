@@ -3159,7 +3159,8 @@ mod tests {
         let (text, has_task) = app.copy_prompt(pid, "项目一", CopyMode::ThisTask);
         assert!(has_task, "填了草稿就该带上本次任务");
         assert!(text.contains("本次任务"), "文案应有本次任务段");
-        assert!(text.contains("task sub --tag aN"), "应让 agent 跑 task sub --tag aN");
+        assert!(text.contains("tba_dispatch("), "应让 agent 走 tba_dispatch");
+        assert!(!text.contains("task sub --tag aN"), "不该再让 agent 跑 task sub");
         assert!(text.contains("界面里的任务标题"), "标题应进文案");
     }
 

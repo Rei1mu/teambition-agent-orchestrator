@@ -40,6 +40,10 @@ const ctx = {
     execute: async () => makeProc(),
   },
   get: () => undefined,
+  inject: (names, cb) => {
+    if (names.includes('webApp')) cb({ webApp: { getAdvertisedUrl: () => 'http://127.0.0.1:51999' } })
+    return () => {}
+  },
   effect: (fn) => { dispose = fn(); return () => {} },
 }
 apply(ctx)
@@ -53,6 +57,8 @@ await tools.get('serve_start').execute({}, run({ header: { id: 'session-real-id'
 assert.equal(specs[0].env.TBA_DSH_HOST_PID, String(process.pid), 'host PID 标记不能丢')
 assert.equal(specs[0].env.DSH_SESSION_ID, 'session-real-id', 'env 必须带会话 id')
 assert.equal(specs[0].dshEnv?.DSH_SESSION_ID, 'session-real-id', '受管 DSH_* 快照也必须带会话 id')
+assert.equal(specs[0].env.DSH_WEB_URL, 'http://127.0.0.1:51999', 'env 必须带实际 Web origin')
+assert.equal(specs[0].dshEnv?.DSH_WEB_URL, 'http://127.0.0.1:51999', '受管 DSH_* 快照也必须带 Web origin')
 
 // 清理后兼容简化 stub 的 session.id 形状。
 dispose?.()

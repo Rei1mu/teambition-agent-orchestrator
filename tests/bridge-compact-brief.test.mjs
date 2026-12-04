@@ -38,11 +38,10 @@ const slim = compactBrief(full)
 assert.ok(full.length > 1000, '样本得够大才比得出差异')
 assert.ok(slim.length < 200, '注入消息必须明显变小: ' + slim.length)
 assert.ok(slim.length * 5 < full.length, '至少压到原来的 1/5')
-assert.ok(slim.includes('task_id: task-xyz'), '保留 task_id')
-assert.ok(slim.includes('tag: a3'), '保留 tag')
+assert.ok(!slim.includes('task_id: task-xyz'), 'task_id boilerplate 不再注入')
+assert.ok(!slim.includes('tag: a3'), 'tag boilerplate 不再注入')
 assert.ok(slim.includes('只改 bridge 代码，写单测。'), '保留任务正文')
-assert.ok(slim.includes('AGENTS.md') && slim.includes('tba cap list'), '保留一行指路')
-for (const dropped of ['## 你的职责', '通用能力', 'git-main', 'lead: 任务状态', '主代理：派活']) {
+for (const dropped of ['## 你的职责', '通用能力', 'git-main', 'lead: 任务状态', '主代理：派活', '已启用 skill']) {
   assert.ok(!slim.includes(dropped), '不该再注入: ' + dropped)
 }
 assert.equal(compactBrief(full.replace(/\n/g, '\r\n')), slim, 'CRLF 简报同样精简')

@@ -1,12 +1,15 @@
 {
   "name": "@local/dsh-tba-preset",
-  "version": "1.1.15",
+  "version": "1.1.18",
   "private": true,
   "type": "module",
   "exports": {
     ".": "./index.js",
     "./client": "./client.js",
     "./*": "./*"
+  },
+  "scripts": {
+    "test": "node --test tba-serve-command.test.js"
   },
   "peerDependencies": {
     "@deepseek-ai/dsh-tools": "*"

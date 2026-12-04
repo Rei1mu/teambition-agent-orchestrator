@@ -36,16 +36,17 @@ git clone https://github.com/Rei1mu/dsh-tba-bridge.git
 
 `cordis.patch.yml` 会挂载 `dsh-tba-bridge` 插件；运行期不产生配置参数。`catalog/dsh-plugin.json` 是插件目录元数据。
 
-## 子代理最终答复自动回写（a19）
+## 子代理最终答复与 smsg 主动消息
 
-子代理只干活、给最终答复：英文 ≤119 字符、只写结论、不调 `send_message`，也不调 `tba ask --done --text` / `tba lead report`。需要用户拍板仍可 `tba ask <aN> -q "问题"`。
+- 普通子代理：最终答复仍折叠空白、截到 119 字符并 wake lead（`subagentWakePayload`）。
+- 聊天/主动消息子代理：最终答复必须显式写 `smsg(from,botid,msg)`。bridge 解析后写
+  `mortis-outbox`，tba `mortis_ws` 以 `{type:"smsg"}` 帧转 mortis-memory 回 IM；
+  **不 wake lead、不取末句、不截断 msg**。
+- `from` 是群/用户来源号，`botid` 是 `<platform>:<selfId>`（平台语义在冒号前）。
+- 媒体标记原样透传：`[pic=<hash>.<jpg/png/gif>]`、`[video=<name>]`、`[audio=<name>]`，
+  目录统一 `C:\Users\user\tba\pic\`。完整契约见 [smsg-media-contract.md](../docs/smsg-media-contract.md)。
 
-1. `POST /tba-bridge/dispatch` 激活/复用 aN 时，记录 child session / aN → task_id。
-2. `session/event`：子代理 `assistant/message` 留最后一条文本；`turn/end(completed)` 触发回写。
-3. 文本折叠空白、截到 119 字符，spawn `tba ask <task_id> --done --text "<answer>"`（`detached`、`windowsHide`、`unref`），写备注 + 状态；重复 `turn/end` 不重复写。
-4. lead 直接用最终答复，不再用 status/report 命令取结论；`tba lead report` 保留。
-
-单测：`node --test index.test.js`（假 spawn 验证回写、截断、幂等）。
+单测：`node --test index.test.js`（smsg 解析、媒体原样、不 wake lead、幂等）。
 
 ## 抽风循环截断
 

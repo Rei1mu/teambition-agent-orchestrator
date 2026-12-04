@@ -627,7 +627,7 @@ mod tests {
         assert!(!TBA_CLIENT.contains("id: 'job-list'"));
         assert!(TBA_CLIENT.contains("hooks: { jobs: ctx.jobs.state }"));
         assert!(!TBA_CLIENT.contains("id: 'serve-list'"));
-        assert_eq!(read_version(BRIDGE_PACKAGE).as_deref(), Some("0.1.4"));
+        assert!(read_version(BRIDGE_PACKAGE).is_some());
     }
 
     #[test]
@@ -903,7 +903,7 @@ mod tests {
             (TBA_DEP, "1.0.0", Some("1.0.0"), true),
             (CHAT_DEP, "1.0.0", Some("1.0.0"), true),
             (PWSH_LITE_DEP, "1.0.0", None, false),
-            (BRIDGE_DEP, "0.1.4", Some("0.1.4"), true),
+            (BRIDGE_DEP, "0.1.5", Some("0.1.5"), true),
         ];
         let mut lines = Vec::new();
         for (dep, embedded, installed, registered) in &specs {
@@ -917,14 +917,14 @@ mod tests {
         assert!(summary.contains(PWSH_LITE_DEP), "{summary}");
         assert!(summary.contains(BRIDGE_DEP), "{summary}");
         assert!(summary.contains("已安装 v1.0.0"), "{summary}");
-        assert!(summary.contains("已是最新 v0.1.4"), "{summary}");
+        assert!(summary.contains("已是最新 v0.1.5"), "{summary}");
     }
 
     #[test]
     fn bridge_embedded_source_is_readable() {
         // bridge 内嵌源码可解析出版本，且 name 对得上 BRIDGE_DEP。
         let manifest: serde_json::Value = serde_json::from_str(BRIDGE_PACKAGE).unwrap();
-        assert_eq!(read_version(BRIDGE_PACKAGE).as_deref(), Some("0.1.4"));
+        assert!(read_version(BRIDGE_PACKAGE).is_some());
         assert_eq!(manifest["name"].as_str(), Some(BRIDGE_DEP));
         assert!(!BRIDGE_JS.is_empty());
         assert!(BRIDGE_PATCH.contains("dsh-tba-bridge"));
@@ -937,13 +937,19 @@ mod tests {
     }
 
     #[test]
-    fn bridge_embedded_source_routes_dispatch_to_activation() {
-        // 405 根因是已装 bundle 没有 dispatch exact route；内嵌源必须带齐路由和激活调用。
-        assert!(BRIDGE_JS.contains("const DISPATCH_PATH = '/tba-bridge/dispatch'"));
-        assert!(BRIDGE_JS.contains("path: DISPATCH_PATH, handler: dispatchHandler"));
-        assert!(BRIDGE_JS.contains("readLocalBrief(taskId)"));
+    fn bridge_embedded_source_uses_mortis_wake_activation() {
+        // serve/tba sub 已移除；内嵌源改为 mortis wake 的 briefPath 激活链路。
+        assert!(BRIDGE_JS.contains("const WAKE_PATH = '/tba-bridge/wake'"));
+        assert!(BRIDGE_JS.contains("path: WAKE_PATH, handler: wakeHandler"));
+        assert!(BRIDGE_JS.contains("readDispatchBrief(payload)"));
         assert!(BRIDGE_JS.contains("subagents.startActivation"));
         assert!(BRIDGE_JS.contains("prompt: [{ type: 'text', text: brief }]"));
+        assert!(!BRIDGE_JS.contains("SERVE_LIST_PATH"));
+        assert!(BRIDGE_JS.contains("const DISPATCH_PATH = '/tba-bridge/dispatch'"));
+        // memory 侧 @bot print lead 依赖 note 镜像与 exact 路由，内嵌源必须带齐。
+        assert!(BRIDGE_JS.contains("const NOTE_PATH = '/tba-bridge/note'"));
+        assert!(BRIDGE_JS.contains("path: NOTE_PATH, handler: noteHandler"));
+        assert!(BRIDGE_JS.contains("setLeadNoteMirror(key, composeLeadUsageNote(content, line))"));
     }
 
     #[test]

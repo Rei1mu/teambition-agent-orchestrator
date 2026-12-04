@@ -36,19 +36,33 @@ pub struct Claim {
     pub question: String,
 }
 
-// aN -> task_id / 子代理 session 的本地绑定。
+// aN -> task_id / owner(lead) session / child session 的本地绑定。
 // 不依赖 claim：claim 台账可能被清理，tag 映射必须独立存活。
 // 落盘 data/tag-map.json（与 data/briefs、data/lead-sessions 同目录）。
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct TagBinding {
     #[serde(default)]
     pub task_id: String,
+    // owner/lead session：创建或显式续派该 aN 时所在会话；不会被子代理 ask 覆盖。
     #[serde(default)]
     pub session_id: String,
+    // 子代理自己的 session：首次 ask 时回填；不参与 next_agent_tag 计数。
+    #[serde(default)]
+    pub child_session_id: String,
     #[serde(default)]
     pub project_id: String,
     #[serde(default)]
     pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct ArchivedTagBinding {
+    #[serde(default)]
+    pub binding: TagBinding,
+    #[serde(default)]
+    pub pruned_at: String,
+    #[serde(default)]
+    pub reason: String,
 }
 
 // 邮件水位 + 会话绑定的合并状态。键是 Teambition task_id（历史 clm-... 只读兼容）。
@@ -64,6 +78,9 @@ pub struct TaskState {
     // 按 task_id 键存这里，跟邮件水位同一份文件、同一次原子写。
     #[serde(default)]
     pub ask_at: String,
+    // 提问人：lead / subagent:aN；ask 落盘，wake_payload 原样带出。
+    #[serde(default)]
+    pub ask_by: String,
     // 子代理标签（aN / agent-N）。替代旧的 claim.note 存 tag。
     #[serde(default)]
     pub tag: String,
@@ -779,11 +796,144 @@ off = [{}]
         self.root.join("tag-map.json")
     }
 
-    pub fn load_tag_map(&self) -> HashMap<String, TagBinding> {
+    fn tag_map_archive_path(&self) -> PathBuf {
+        self.root.join("tag-map.archive.json")
+    }
+
+    // tag-map 的键必须含 owner/lead session：两个会话可以各有一个 a1，
+    // 绝不让裸 aN 的全局映射把旧 owner 带到新会话。
+    pub fn tag_map_key(tag: &str, session_id: &str) -> String {
+        let tag = tag.trim();
+        let sid = crate::ops::normalize_session_id(session_id);
+        format!("{tag}@{sid}")
+    }
+
+    pub fn tag_from_map_key(key: &str) -> &str {
+        key.split_once('@').map(|(tag, _)| tag).unwrap_or(key)
+    }
+
+    pub fn tag_map_entries(&self) -> Vec<(String, TagBinding)> {
+        self.load_tag_map()
+            .into_iter()
+            .map(|(key, b)| (Self::tag_from_map_key(&key).to_string(), b))
+            .collect()
+    }
+
+    pub fn tag_binding_for_session(&self, tag: &str, session_id: &str) -> Option<TagBinding> {
+        let tag = tag.trim();
+        if tag.is_empty() || !crate::ops::is_agent_tag(tag) {
+            return None;
+        }
+        let map = self.load_tag_map();
+        let scoped = Self::tag_map_key(tag, session_id);
+        if let Some(b) = map.get(&scoped) {
+            return Some(b.clone());
+        }
+        // 无 owner 的旧映射可以读，但它绝不能携带旧 session_id。
+        let global = Self::tag_map_key(tag, "");
+        if scoped != global {
+            if let Some(b) = map.get(&global) {
+                if b.session_id.trim().is_empty() {
+                    return Some(b.clone());
+                }
+            }
+        }
+        None
+    }
+
+    pub fn tag_binding_for_child_session(&self, tag: &str, child_sid: &str) -> Option<TagBinding> {
+        let tag = tag.trim();
+        let child = crate::ops::normalize_session_id(child_sid);
+        if tag.is_empty() || child.is_empty() {
+            return None;
+        }
+        self.tag_map_entries()
+            .into_iter()
+            .find(|(t, b)| t == tag && crate::ops::normalize_session_id(&b.child_session_id) == child)
+            .map(|(_, b)| b)
+    }
+
+    pub fn tag_binding_for_task(&self, task_id: &str) -> Option<(String, TagBinding)> {
+        let task_id = task_id.trim();
+        if task_id.is_empty() {
+            return None;
+        }
+        self.tag_map_entries()
+            .into_iter()
+            .find(|(_, b)| b.task_id == task_id)
+    }
+
+    // 旧版裸 aN 键按 binding 里的 owner 迁到会话隔离键；owner 为空落到 aN@。
+    fn rekey_tag_map(map: &mut HashMap<String, TagBinding>) -> bool {
+        let old = std::mem::take(map);
+        let mut changed = false;
+        for (key, b) in old {
+            let tag = Self::tag_from_map_key(&key).to_string();
+            let next = Self::tag_map_key(&tag, &b.session_id);
+            if next != key {
+                changed = true;
+            }
+            map.insert(next, b);
+        }
+        changed
+    }
+
+    fn load_tag_map_raw(&self) -> HashMap<String, TagBinding> {
         match std::fs::read_to_string(self.tag_map_path()) {
             Ok(s) => serde_json::from_str::<HashMap<String, TagBinding>>(&s).unwrap_or_default(),
             Err(_) => HashMap::new(),
         }
+    }
+
+    pub fn load_tag_map(&self) -> HashMap<String, TagBinding> {
+        let mut map = self.load_tag_map_raw();
+        let mut changed = self.migrate_legacy_tag_owners(&mut map);
+        changed |= Self::rekey_tag_map(&mut map);
+        if changed {
+            let _ = self.save_tag_map(&map);
+        }
+        map
+    }
+
+    // 旧数据的 session_id 被 ask 覆盖成 child session；从 task-state.parent 指向的
+    // lead claim 标题恢复 owner，并把被覆盖的 session 挪到 child_session_id。
+    fn migrate_legacy_tag_owners(&self, map: &mut HashMap<String, TagBinding>) -> bool {
+        let claims = self.load_claims();
+        let mut changed = false;
+        for b in map.values_mut() {
+            if !b.child_session_id.is_empty() || b.task_id.trim().is_empty() {
+                continue;
+            }
+            let Some(st) = self.task_state(&b.task_id) else { continue };
+            let child = st.session.trim();
+            if child.is_empty() {
+                continue;
+            }
+            if crate::ops::normalize_session_id(&b.session_id)
+                != crate::ops::normalize_session_id(child)
+            {
+                continue;
+            }
+            let parent = st.parent.trim();
+            if parent.is_empty() {
+                continue;
+            }
+            let owner = claims
+                .iter()
+                .find(|c| c.task_id == parent && c.task_name.starts_with("lead:"))
+                .and_then(|c| c.task_name.strip_prefix("lead:"))
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(crate::ops::normalize_session_id)
+                .unwrap_or("");
+            if owner.is_empty() {
+                continue;
+            }
+            b.child_session_id = b.session_id.clone();
+            b.session_id = owner.to_string();
+            changed = true;
+        }
+        changed
     }
 
     pub fn save_tag_map(&self, map: &HashMap<String, TagBinding>) -> Result<(), String> {
@@ -806,7 +956,8 @@ off = [{}]
         Err(format!("保存 tag-map.json 失败: {last}"))
     }
 
-    // 建任务时落绑定：tag -> task_id / session_id / project_id（覆盖式，同 tag 只留一条）。
+    // 建任务时落绑定：(tag, owner session) -> task_id / project_id。
+    // 键按会话隔离；全局键只表示「无 owner」，绝不继承旧 owner。
     pub fn set_tag_binding(
         &self,
         tag: &str,
@@ -815,16 +966,20 @@ off = [{}]
         project_id: &str,
     ) -> Result<(), String> {
         let tag = tag.trim();
-        if tag.is_empty() || task_id.trim().is_empty() {
+        let task_id = task_id.trim();
+        if tag.is_empty() || task_id.is_empty() {
             return Ok(());
         }
+        let key = Self::tag_map_key(tag, session_id);
         let mut map = self.load_tag_map();
-        let old = map.get(tag).cloned().unwrap_or_default();
+        let old = map.get(&key).cloned().unwrap_or_default();
+        let child_session_id = if old.task_id == task_id { old.child_session_id } else { String::new() };
         map.insert(
-            tag.to_string(),
+            key,
             TagBinding {
-                task_id: task_id.trim().to_string(),
-                session_id: if session_id.trim().is_empty() { old.session_id } else { session_id.trim().to_string() },
+                task_id: task_id.to_string(),
+                session_id: session_id.trim().to_string(),
+                child_session_id,
                 project_id: if project_id.trim().is_empty() { old.project_id } else { project_id.trim().to_string() },
                 created_at: if old.created_at.is_empty() { chrono::Local::now().to_rfc3339() } else { old.created_at },
             },
@@ -832,31 +987,128 @@ off = [{}]
         self.save_tag_map(&map)
     }
 
+    // 兼容只读调用：按当前 DSH 会话查；绝不返回别的会话的 aN 绑定。
     pub fn tag_binding(&self, tag: &str) -> Option<TagBinding> {
-        let tag = tag.trim();
-        if tag.is_empty() {
-            return None;
-        }
-        self.load_tag_map().remove(tag)
+        let sid = std::env::var("DSH_SESSION_ID").unwrap_or_default();
+        self.tag_binding_for_session(tag, &sid)
     }
 
-    // 子代理第一次 ask 时才拿得到它自己的 session_id，回填到 tag 绑定。
-    pub fn fill_tag_binding_session(&self, task_id: &str, session_id: &str) {
-        let session_id = session_id.trim();
-        if task_id.trim().is_empty() || session_id.is_empty() {
+    // 子代理第一次 ask 时才拿得到自己的 session_id：只写 child_session_id，
+    // 绝不覆盖 owner(session_id)，否则 next_agent_tag 会误判 aN 没用过。
+    pub fn fill_tag_child_session(&self, task_id: &str, child_sid: &str) {
+        let child_sid = child_sid.trim();
+        if task_id.trim().is_empty() || child_sid.is_empty() {
             return;
         }
         let mut map = self.load_tag_map();
         let mut changed = false;
         for b in map.values_mut() {
-            if b.task_id == task_id && b.session_id != session_id {
-                b.session_id = session_id.to_string();
+            if b.task_id == task_id && b.child_session_id != child_sid {
+                b.child_session_id = child_sid.to_string();
                 changed = true;
             }
         }
         if changed {
             let _ = self.save_tag_map(&map);
         }
+    }
+
+    #[allow(dead_code)]
+    #[deprecated(note = "use fill_tag_child_session; session_id is now owner/lead session")]
+    pub fn fill_tag_binding_session(&self, task_id: &str, child_sid: &str) {
+        self.fill_tag_child_session(task_id, child_sid);
+    }
+
+    fn load_tag_archive(&self) -> HashMap<String, ArchivedTagBinding> {
+        match std::fs::read_to_string(self.tag_map_archive_path()) {
+            Ok(s) => serde_json::from_str::<HashMap<String, ArchivedTagBinding>>(&s)
+                .unwrap_or_default(),
+            Err(_) => HashMap::new(),
+        }
+    }
+
+    fn save_tag_archive(&self, map: &HashMap<String, ArchivedTagBinding>) -> Result<(), String> {
+        self.ensure_dirs()?;
+        let s = serde_json::to_string_pretty(map).map_err(|e| e.to_string())?;
+        let path = self.tag_map_archive_path();
+        let tmp = self.root.join(".tag-map.archive.json.tmp");
+        std::fs::write(&tmp, s).map_err(|e| e.to_string())?;
+        for _ in 0..10 {
+            if std::fs::rename(&tmp, &path).is_ok() {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
+        let _ = std::fs::remove_file(&tmp);
+        Err("保存 tag-map.archive.json 失败".to_string())
+    }
+
+    fn tag_binding_is_active(&self, b: &TagBinding, claims: &[Claim]) -> bool {
+        if claims.iter().any(|c| c.task_id == b.task_id && c.active()) {
+            return true;
+        }
+        self.task_state(&b.task_id)
+            .map(|s| {
+                !s.session.is_empty()
+                    || !s.ask_at.is_empty()
+                    || s.collect_staged
+                    || s.collect_reported
+            })
+            .unwrap_or(false)
+    }
+
+    // 新会话 bind 时按需归档清理：只删其它 owner 的旧绑定，活跃任务/仍活着的
+    // 子会话/保留期内的记录一律不动。child_alive 由调用方提供（DSH 投影判活）。
+    pub fn prune_tag_map<F>(
+        &self,
+        current_sid: &str,
+        retention_days: i64,
+        child_alive: F,
+    ) -> Result<usize, String>
+    where
+        F: Fn(&str) -> bool,
+    {
+        let current = crate::ops::normalize_session_id(current_sid);
+        if current.is_empty() {
+            return Ok(0);
+        }
+        let min_age = retention_days.max(1).saturating_mul(86_400);
+        let claims = self.load_claims();
+        let mut map = self.load_tag_map();
+        let mut archive = self.load_tag_archive();
+        let mut removed = 0usize;
+
+        for (key, b) in map.clone() {
+            let tag = Self::tag_from_map_key(&key).to_string();
+            if crate::ops::normalize_session_id(&b.session_id) == current {
+                continue;
+            }
+            if age_secs(&b.created_at) < min_age {
+                continue;
+            }
+            if self.tag_binding_is_active(&b, &claims) {
+                continue;
+            }
+            if !b.child_session_id.is_empty() && child_alive(&b.child_session_id) {
+                continue;
+            }
+            let archive_key = format!("{}@{}", tag, crate::ops::normalize_session_id(&b.session_id));
+            archive.insert(
+                archive_key,
+                ArchivedTagBinding {
+                    binding: b,
+                    pruned_at: chrono::Local::now().to_rfc3339(),
+                    reason: "owner-prune".to_string(),
+                },
+            );
+            map.remove(&key);
+            removed += 1;
+        }
+        if removed > 0 {
+            self.save_tag_archive(&archive)?;
+            self.save_tag_map(&map)?;
+        }
+        Ok(removed)
     }
 
     // 换 lead session 时整表清空：旧会话留下的水位/映射一律作废。
@@ -966,20 +1218,114 @@ mod tests {
         // 没有 claims.jsonl：aN 映射只靠 tag-map.json。
         assert!(!root.join("claims.jsonl").exists());
         store.set_tag_binding("a6", "task-a6", "", "p-1").unwrap();
-        let b = store.tag_binding("a6").unwrap();
+        let b = store.tag_binding_for_session("a6", "").unwrap();
         assert_eq!(b.task_id, "task-a6");
         assert_eq!(b.project_id, "p-1");
         assert!(b.session_id.is_empty());
-        // 子代理首次 ask 回填 session；覆盖写不丢 project / session。
-        store.fill_tag_binding_session("task-a6", "session-child");
-        let b = store.tag_binding("a6").unwrap();
-        assert_eq!(b.session_id, "session-child");
+        assert!(b.child_session_id.is_empty());
+
+        // 子代理首次 ask 只回填 child_session_id，owner 不动。
+        store.fill_tag_child_session("task-a6", "session-child");
+        let b = store.tag_binding_for_session("a6", "").unwrap();
+        assert_eq!(b.session_id, "");
+        assert_eq!(b.child_session_id, "session-child");
         assert_eq!(b.project_id, "p-1");
+
+        // 同 task_id 覆盖写保留 child；换 task_id 则清空 child（新子代理还没 ask）。
+        store.set_tag_binding("a6", "task-a6", "", "p-1").unwrap();
+        assert_eq!(store.tag_binding_for_session("a6", "").unwrap().child_session_id, "session-child");
         store.set_tag_binding("a6", "task-a6-new", "", "p-1").unwrap();
-        let b = store.tag_binding("a6").unwrap();
+        let b = store.tag_binding_for_session("a6", "").unwrap();
         assert_eq!(b.task_id, "task-a6-new");
-        assert_eq!(b.session_id, "session-child");
-        assert!(store.tag_binding("a99").is_none());
+        assert!(b.child_session_id.is_empty());
+        assert!(store.tag_binding_for_session("a99", "").is_none());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    fn lead_claim(task_id: &str, title: &str) -> Claim {
+        Claim {
+            claim_id: format!("clm-{task_id}"),
+            task_id: task_id.to_string(),
+            task_name: title.to_string(),
+            project_id: "p-test".to_string(),
+            stage_from: STAGE_DOING.to_string(),
+            stage_to: STAGE_DOING.to_string(),
+            agent: "mcp".to_string(),
+            cwd: String::new(),
+            created_at: String::new(),
+            updated_at: String::new(),
+            note: String::new(),
+            last_note: String::new(),
+            heartbeat_at: String::new(),
+            tasklist_from: String::new(),
+            question: String::new(),
+        }
+    }
+
+    #[test]
+    fn migrate_legacy_tag_owner_from_parent_lead() {
+        let root = tmp("tag-map-migrate");
+        let store = Store { root: root.clone() };
+        store.save_claims(&[lead_claim("lead-1", "lead: session-owner")]).unwrap();
+        store.update_task_state("task-a2", |s| {
+            s.session = "child-session".into();
+            s.parent = "lead-1".into();
+        }).unwrap();
+        // 老格式：只有 session_id，且被 ask 覆盖成 child session。
+        let raw = serde_json::json!({
+            "a2": {
+                "task_id": "task-a2",
+                "session_id": "child-session",
+                "project_id": "p-test",
+                "created_at": "2026-01-01T00:00:00+08:00"
+            }
+        });
+        std::fs::write(store.tag_map_path(), raw.to_string()).unwrap();
+
+        let b = store.tag_binding_for_session("a2", "owner").unwrap(); // load 时 lazy 迁移
+        assert_eq!(b.session_id, "owner");
+        assert_eq!(b.child_session_id, "child-session");
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(store.tag_map_path()).unwrap()).unwrap();
+        assert_eq!(saved["a2@owner"]["session_id"], "owner");
+        assert_eq!(saved["a2@owner"]["child_session_id"], "child-session");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn prune_tag_map_archives_stale_and_keeps_current_and_active() {
+        let root = tmp("tag-map-prune");
+        let store = Store { root: root.clone() };
+        let old = "2026-01-01T00:00:00+08:00";
+        store.set_tag_binding("a1", "task-current", "session-current", "p-test").unwrap();
+        store.set_tag_binding("a2", "task-active", "session-old", "p-test").unwrap();
+        store.set_tag_binding("a3", "task-stale", "session-old", "p-test").unwrap();
+        store.set_tag_binding("a4", "task-child-alive", "session-old", "p-test").unwrap();
+        for (tag, sid, created) in [
+            ("a1", "session-current", old), ("a2", "session-old", old),
+            ("a3", "session-old", old), ("a4", "session-old", old),
+        ] {
+            let mut map = store.load_tag_map_raw();
+            let key = Store::tag_map_key(tag, sid);
+            if let Some(b) = map.get_mut(&key) { b.created_at = created.to_string(); }
+            store.save_tag_map(&map).unwrap();
+        }
+        store.save_claims(&[lead_claim("active-claim", "a2: active")]).unwrap();
+        let mut claims = store.load_claims();
+        claims[0].task_id = "task-active".to_string();
+        claims[0].task_name = "a2: active".to_string();
+        store.save_claims(&claims).unwrap();
+        store.update_task_state("task-child-alive", |s| s.session = "child-alive".into()).unwrap();
+        store.fill_tag_child_session("task-child-alive", "child-alive");
+
+        let removed = store.prune_tag_map("session-current", 7, |sid| sid == "child-alive").unwrap();
+        assert_eq!(removed, 1, "只归档 a3：当前 owner、活动任务、活着的子会话都保留");
+        assert!(store.tag_binding_for_session("a1", "session-current").is_some());
+        assert!(store.tag_binding_for_session("a2", "session-old").is_some());
+        assert!(store.tag_binding_for_session("a4", "session-old").is_some());
+        assert!(store.tag_binding_for_session("a3", "session-old").is_none());
+        let archive = store.load_tag_archive();
+        assert!(archive.keys().any(|k| k.starts_with("a3@")));
         let _ = std::fs::remove_dir_all(&root);
     }
 }

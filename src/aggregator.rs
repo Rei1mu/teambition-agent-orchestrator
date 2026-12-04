@@ -13,24 +13,57 @@
  * → dsh-tba-bridge 插件 steer() 注入会话、立刻插队执行。
  */
 
-use crate::config::STAGE_DONE;
+use crate::config::{STAGE_DONE, STAGE_WAIT};
 use crate::events;
-use crate::mail::{marker_hit, ImapSession};
+use crate::mail::marker_hit;
 use crate::ops::{
     add_todo_task, ask, close_claim, close_done_task_by_task_id, match_project_id,
-    parse_add_task, parse_reply, resume, write_wake_request, ReplyAction,
+    is_agent_tag, notify_child_reply_to_lead, parse_add_task, parse_reply, resume,
+    write_wake_request, ReplyAction,
 };
-use crate::store::{Claim, Store};
+use crate::store::{Claim, Store, TagBinding};
 use crate::tools::CommentInfo;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::Instant;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
-const MAIL_POLL_SECS: u64 = 5;
 const COMMENT_POLL_SECS: u64 = 10;
+
+// tba sub 常驻进程的本地控制端点：只绑 loopback，逐请求再核 peer + Host。
+const TASK_SUB_PATH: &str = "/tba/task-sub";
+const TASK_SUB_ENDPOINT_DIR: &str = "task-sub-endpoints";
+const MAX_TASK_SUB_BODY: usize = 1024 * 1024;
+
+#[derive(Debug, Deserialize)]
+struct TaskSubRequest {
+    tag: String,
+    title: String,
+    brief: String,
+    #[serde(default, rename = "sessionId")]
+    session_id: Option<String>,
+    #[serde(default)]
+    project: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+struct TaskSubResponse {
+    task_id: String,
+    tag: String,
+}
+
+#[derive(Debug, Serialize)]
+struct TaskSubEndpoint {
+    cwd: String,
+    pid: u32,
+    port: u16,
+    nonce: String,
+    started_at: String,
+}
 
 // 每个 claim 的评论水位：基准时间 + 上一条评论时间。
 // 等价于旧 wait() 里的 WatchBaseline + last_comment_ts，内联在聚合器里。
@@ -74,93 +107,347 @@ impl CommentCursor {
     }
 }
 
+// 评论轮询目标。claims.jsonl 里的老 claim 照旧；claim-free 的 aN 任务从 tag-map 补进来，
+// 否则子代理的评论回复永远没人扫（用户回 9 才由 lead 汇总）。
+struct CommentTarget {
+    claim: Claim,
+    child: Option<(String, TagBinding)>,
+}
+
+fn comment_targets(store: &Store) -> Vec<CommentTarget> {
+    let mut out: Vec<CommentTarget> = store
+        .reply_eligible_claims()
+        .into_iter()
+        .map(|claim| CommentTarget { claim, child: None })
+        .collect();
+    let mut known: HashSet<String> = out.iter().map(|t| t.claim.task_id.clone()).collect();
+    let now = chrono::Local::now().to_rfc3339();
+    for (tag, binding) in store.tag_map_entries() {
+        if !is_agent_tag(&tag) {
+            continue;
+        }
+        let task_id = binding.task_id.trim();
+        if task_id.is_empty() || !known.insert(task_id.to_string()) {
+            continue;
+        }
+        // 只扫仍在提问窗口的 aN：ask 写过 ask_at，resume/收尾会清掉。
+        if store.ask_at(task_id).is_empty() {
+            continue;
+        }
+        let project_id = if binding.project_id.trim().is_empty() {
+            crate::ops::read_project_binding().unwrap_or_default()
+        } else {
+            binding.project_id.trim().to_string()
+        };
+        out.push(CommentTarget {
+            claim: Claim {
+                claim_id: task_id.to_string(),
+                task_id: task_id.to_string(),
+                task_name: format!("{tag}:子任务"),
+                project_id,
+                stage_from: STAGE_WAIT.to_string(),
+                stage_to: STAGE_WAIT.to_string(),
+                agent: tag.clone(),
+                cwd: String::new(),
+                created_at: binding.created_at.clone(),
+                updated_at: now.clone(),
+                note: String::new(),
+                last_note: String::new(),
+                heartbeat_at: String::new(),
+                tasklist_from: String::new(),
+                question: String::new(),
+            },
+            child: Some((tag, binding)),
+        });
+    }
+    out
+}
+
+// Host 头与 TCP peer 都必须是 loopback；bind 127.0.0.1 只是第一层。
+fn loopback_host(host: &str) -> bool {
+    let h = host.trim();
+    let bare = if let Some(rest) = h.strip_prefix('[') {
+        rest.split_once(']').map(|(addr, _)| addr).unwrap_or(h)
+    } else {
+        h.split(':').next().unwrap_or(h)
+    };
+    bare == "127.0.0.1" || bare == "::1" || bare.eq_ignore_ascii_case("localhost")
+}
+
+fn loopback_peer(peer: &std::net::SocketAddr) -> bool {
+    peer.ip().is_loopback()
+}
+
+fn header_eq(headers: &HashMap<String, String>, key: &str, expected: &str) -> bool {
+    headers.get(key).map(|v| v.trim() == expected).unwrap_or(false)
+}
+
+fn parse_task_sub_request(raw: &[u8]) -> Result<TaskSubRequest, String> {
+    let mut req: TaskSubRequest = serde_json::from_slice(raw).map_err(|e| format!("非法 JSON: {e}"))?;
+    req.tag = req.tag.trim().to_string();
+    req.title = req.title.trim().to_string();
+    req.brief = req.brief.trim().to_string();
+    req.session_id = req.session_id.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+    req.project = req.project.map(|p| p.trim().to_string()).filter(|p| !p.is_empty());
+    if !is_agent_tag(&req.tag) {
+        return Err(format!("tag 必须是 aN（a1/a2/…），收到「{}」", req.tag));
+    }
+    if req.title.is_empty() {
+        return Err("title 不能为空".to_string());
+    }
+    if req.brief.is_empty() {
+        return Err("brief 不能为空".to_string());
+    }
+    Ok(req)
+}
+
+fn task_sub_response(task_id: &str, tag: &str) -> TaskSubResponse {
+    TaskSubResponse { task_id: task_id.to_string(), tag: tag.to_string() }
+}
+
+fn json_error(message: &str) -> String {
+    serde_json::json!({ "error": message }).to_string()
+}
+
+// 工作区键：Rust/JS 两边同一套 FNV-1a，避免 bridge 猜端口。
+fn task_sub_key(cwd: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce4_8422_2325;
+    for byte in cwd.to_lowercase().as_bytes() {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x100_0000_01b3);
+    }
+    format!("{hash:016x}")
+}
+
+fn task_sub_endpoint_path(root: &Path, cwd: &str) -> PathBuf {
+    root.join(TASK_SUB_ENDPOINT_DIR).join(format!("{}.json", task_sub_key(cwd)))
+}
+
+fn write_task_sub_endpoint(path: &Path, endpoint: &TaskSubEndpoint) -> Result<(), String> {
+    std::fs::create_dir_all(path.parent().unwrap()).map_err(|e| e.to_string())?;
+    let body = serde_json::to_string(endpoint).map_err(|e| e.to_string())?;
+    let tmp = path.with_extension(format!("{}.tmp", std::process::id()));
+    std::fs::write(&tmp, body).map_err(|e| e.to_string())?;
+    std::fs::rename(&tmp, path).map_err(|e| e.to_string())
+}
+
+fn read_http_request(
+    stream: &mut TcpStream,
+) -> Result<(String, String, HashMap<String, String>, Vec<u8>), String> {
+    stream.set_read_timeout(Some(Duration::from_secs(5))).map_err(|e| e.to_string())?;
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 8192];
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        if buf.len() > MAX_TASK_SUB_BODY {
+            return Err("请求头过大".to_string());
+        }
+        let n = stream.read(&mut chunk).map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Err("连接提前关闭".to_string());
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    };
+    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let mut lines = head.split("\r\n");
+    let request_line = lines.next().ok_or("缺少请求行")?;
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().ok_or("缺少方法")?.to_string();
+    let path = parts.next().ok_or("缺少路径")?.to_string();
+    let mut headers = HashMap::new();
+    for line in lines {
+        if let Some((key, value)) = line.split_once(':') {
+            headers.insert(key.trim().to_ascii_lowercase(), value.trim().to_string());
+        }
+    }
+    let content_len = headers
+        .get("content-length")
+        .and_then(|v| v.parse::<usize>().ok())
+        .unwrap_or(0);
+    if content_len > MAX_TASK_SUB_BODY {
+        return Err("请求体过大".to_string());
+    }
+    while buf.len() < header_end + content_len {
+        let n = stream.read(&mut chunk).map_err(|e| e.to_string())?;
+        if n == 0 {
+            return Err("请求体不完整".to_string());
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    Ok((method, path, headers, buf[header_end..header_end + content_len].to_vec()))
+}
+
+fn respond_http(stream: &mut TcpStream, status: u16, reason: &str, body: &str) {
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let head = format!(
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n",
+        body.as_bytes().len()
+    );
+    let _ = stream.write_all(head.as_bytes());
+    let _ = stream.write_all(body.as_bytes());
+    let _ = stream.flush();
+}
+
+fn handle_task_sub_stream(
+    store: &Store,
+    stream: &mut TcpStream,
+    token: &str,
+    nonce: &str,
+    lock: &Mutex<()>,
+) {
+    let (method, path, headers, body) = match read_http_request(stream) {
+        Ok(v) => v,
+        Err(e) => {
+            respond_http(stream, 400, "Bad Request", &json_error(&e));
+            return;
+        }
+    };
+    if method != "POST" || path != TASK_SUB_PATH {
+        respond_http(stream, 404, "Not Found", &json_error("unknown endpoint"));
+        return;
+    }
+    let peer = match stream.peer_addr() {
+        Ok(p) if loopback_peer(&p) => p,
+        _ => {
+            respond_http(stream, 403, "Forbidden", &json_error("loopback peer only"));
+            return;
+        }
+    };
+    let host = headers.get("host").map(String::as_str).unwrap_or("");
+    if !loopback_host(host) {
+        respond_http(stream, 403, "Forbidden", &json_error("loopback host only"));
+        return;
+    }
+    if !header_eq(&headers, "x-tba-bridge-token", token) {
+        respond_http(stream, 401, "Unauthorized", &json_error("bad token"));
+        return;
+    }
+    if !header_eq(&headers, "x-tba-task-sub-nonce", nonce) {
+        respond_http(stream, 401, "Unauthorized", &json_error("bad endpoint nonce"));
+        return;
+    }
+    let req = match parse_task_sub_request(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            respond_http(stream, 400, "Bad Request", &json_error(&e));
+            return;
+        }
+    };
+    // 同一个 tag 的并发请求串行化；task_new 按 tag-map 复用同 tag 任务，
+    // 重复调用仍完整走建任务/写 brief/置进行中/POST dispatch，只是不建第二份任务。
+    let _guard = match lock.lock() {
+        Ok(g) => g,
+        Err(_) => {
+            respond_http(stream, 500, "Internal Server Error", &json_error("control lock poisoned"));
+            return;
+        }
+    };
+    let created = match crate::cmds::task_sub_from_control(
+        store,
+        &req.tag,
+        &req.title,
+        &req.brief,
+        req.project.as_deref(),
+        req.session_id.as_deref(),
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            respond_http(stream, 500, "Internal Server Error", &json_error(&e));
+            return;
+        }
+    };
+    let body = serde_json::to_string(&task_sub_response(&created.task_id, &created.tag)).unwrap_or_default();
+    respond_http(stream, 200, "OK", &body);
+    eprintln!("tba task-sub：创建 {} {}（来自 loopback {peer}）", created.tag, created.task_id);
+}
+
+pub(crate) fn spawn_task_sub_control(store: &Store, alive: Arc<AtomicBool>) {
+    let store = store.clone();
+    std::thread::spawn(move || {
+        let listener = match TcpListener::bind("127.0.0.1:0") {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("tba task-sub：控制端点绑定失败（{e}），tba_dispatch 不可用");
+                return;
+            }
+        };
+        if let Err(e) = listener.set_nonblocking(true) {
+            eprintln!("tba task-sub：控制端点设置非阻塞失败（{e}）");
+            return;
+        }
+        let port = match listener.local_addr() {
+            Ok(a) => a.port(),
+            Err(e) => {
+                eprintln!("tba task-sub：拿不到控制端口（{e}）");
+                return;
+            }
+        };
+        let token = match crate::ops::bridge_token(&store.root) {
+            Some(t) => t,
+            None => {
+                eprintln!("tba task-sub：缺少 bridge token，控制端点未启动");
+                return;
+            }
+        };
+        let cwd = std::env::current_dir()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let nonce = format!("{:x}-{:x}-{port}", now, std::process::id());
+        let endpoint_path = task_sub_endpoint_path(&store.root, &cwd);
+        let endpoint = TaskSubEndpoint {
+            cwd,
+            pid: std::process::id(),
+            port,
+            nonce: nonce.clone(),
+            started_at: chrono::Local::now().to_rfc3339(),
+        };
+        if let Err(e) = write_task_sub_endpoint(&endpoint_path, &endpoint) {
+            eprintln!("tba task-sub：端点信息落盘失败（{e}），tba_dispatch 不可用");
+            return;
+        }
+        let lock = Mutex::new(());
+        while alive.load(Ordering::Relaxed) {
+            match listener.accept() {
+                Ok((mut stream, _peer)) => {
+                    handle_task_sub_stream(&store, &mut stream, &token, &nonce, &lock);
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(e) => {
+                    eprintln!("tba task-sub：控制端点 accept 失败（{e}）");
+                    std::thread::sleep(Duration::from_millis(500));
+                }
+            }
+        }
+        let _ = std::fs::remove_file(&endpoint_path);
+    });
+}
+
 pub fn run_aggregator(store: Store, alive: Arc<AtomicBool>) {
-    let mut imap: Option<ImapSession> = None;
+    spawn_task_sub_control(&store, alive.clone());
     let mut cursors: HashMap<String, CommentCursor> = HashMap::new();
-    let mut last_mail = Instant::now() - std::time::Duration::from_secs(MAIL_POLL_SECS);
     let mut last_comment = Instant::now() - std::time::Duration::from_secs(COMMENT_POLL_SECS);
 
     while alive.load(Ordering::Relaxed) {
-        let active = store.reply_eligible_claims();
-        if active.is_empty() && !crate::mail::can_receive(&store.load_config()) {
-            std::thread::sleep(std::time::Duration::from_secs(MAIL_POLL_SECS));
+        let targets = comment_targets(&store);
+        if targets.is_empty() {
+            std::thread::sleep(std::time::Duration::from_secs(COMMENT_POLL_SECS));
             continue;
-        }
-
-        // 本地台账没有 claim 时，跳过按 claim 轮扫评论；邮件仍要扫，
-        // 才能处理「已解决列任务 + 旧 marker」的回 1。
-        let mail_due = crate::mail::can_receive(&store.load_config())
-            && last_mail.elapsed().as_secs() >= MAIL_POLL_SECS;
-        let comment_due = !active.is_empty() && last_comment.elapsed().as_secs() >= COMMENT_POLL_SECS;
-        if !mail_due && !comment_due {
-            std::thread::sleep(std::time::Duration::from_secs(MAIL_POLL_SECS));
-            continue;
-        }
-
-        // ---- 邮件：1 条连接扫全部，按 marker 分发 ----
-        if mail_due {
-            last_mail = Instant::now();
-            if imap.is_none() {
-                imap = Some(ImapSession::new(
-                    store.load_config(),
-                    crate::mail::MailScan::with_watermark(None),
-                ));
-            }
-            match imap.as_mut().unwrap().poll_all() {
-                Ok(msgs) => {
-                    for (subject, body, _uid) in msgs {
-                        // 一封邮件可能同时带多个 marker（转发/引用），只归最近的活跃 claim。
-                        // marker 主体是 [TB <task_id>]；历史 [TB <clm-...>] 只读兼容。
-                        let mut hits: Vec<(&Claim, String)> = active
-                            .iter()
-                            .filter_map(|c| match_marker(c, &subject, &body).map(|m| (c, m)))
-                            .collect();
-                        hits.sort_by(|a, b| b.0.heartbeat().cmp(a.0.heartbeat()));
-                        if let Some((c, marker)) = hits.first() {
-                            let text = crate::mail::clean_reply(&body, marker);
-                            handle_message(&store, c, &text, "mail", None);
-                        } else if let Some(marker) = extract_task_marker(&subject, &body) {
-                            // 本地 claim 已不存在（迁移/跨会话/手工 finish）：远端「已解决」
-                            // 任务的回复仍记事件并唤醒；回 1 额外把任务升级成「已完成」。
-                            let task_id = task_id_from_marker(&marker);
-                            let text = crate::mail::clean_reply(&body, &marker);
-                            // 旁路 1：无本地 claim 的邮件也要拦 9，不然会直接写一条普通 wake。
-                            if is_aggregate_nine(&text) {
-                                handle_aggregate_nine(
-                                    &store,
-                                    &crate::ops::read_project_binding().unwrap_or_default(),
-                                );
-                                continue;
-                            }
-                            let (action, _body) = parse_reply(&text);
-                            events::append(&store.root, task_id, "mail", &text, &action.event_tag());
-                            // write_wake_request 自带 fin 早退：回 1 不会白唤醒。
-                            write_wake_request(
-                                &store.root,
-                                task_id,
-                                &wake_text("mail", &text),
-                                &action.event_tag(),
-                            );
-                            if action == ReplyAction::Closed {
-                                match close_done_task_by_task_id(&store, task_id, &format!("{subject}\n{body}")) {
-                                    Ok(task_id) => eprintln!("… 无 claim 回1远端收尾 {marker}: task {task_id}"),
-                                    Err(e) => eprintln!("… 无 claim 回1远端收尾 {marker} 失败: {e}"),
-                                }
-                            }
-                        }
-                    }
-                }
-                Err(e) => {
-                    eprintln!("… 聚合 IMAP 失败（下轮重连）: {e}");
-                    imap = None; // 断开，下轮 open()
-                }
-            }
         }
 
         // ---- 评论：每 claim 轮，按各自水位过滤 ----
         if last_comment.elapsed().as_secs() >= COMMENT_POLL_SECS {
             last_comment = Instant::now();
-            for c in &active {
+            for target in &targets {
+                let c = &target.claim;
                 // Ctx 每次新建会 discover（MCP 往返）；聚合器是慢循环，成本可接受。
                 let mut ctx = match crate::ops::Ctx::new(store.clone(), false) {
                     Ok(x) => x,
@@ -185,9 +472,7 @@ pub fn run_aggregator(store: Store, alive: Arc<AtomicBool>) {
                     cur.advance(latest);
                 }
                 if !fresh.is_empty() {
-                    // events 里已落过同样正文的评论直接跳过：拦住跨轮重复
-                    // （水位解析失败 / 多实例并发时同一条评论被当新评论重放），
-                    // 免得同一条评论触发两次 wake 重复唤醒会话、烧 token。
+                    // events 里已落过同样正文的评论直接跳过：拦住跨轮重复。
                     let seen: std::collections::HashSet<String> = events::load(&store.root)
                         .into_iter()
                         .filter(|e| e.task_id == c.claim_id && e.source == "comment")
@@ -198,9 +483,6 @@ pub fn run_aggregator(store: Store, alive: Arc<AtomicBool>) {
                         .filter(|x| !seen.contains(&comment_dedup_key(&x.text)))
                         .collect();
                     if !new.is_empty() {
-                        // 多条 wake 文件会互相覆盖（bridge 只读最后一个），所以
-                        // events 每条都记，wake 只写一次：多条时用带条数的合并摘要，
-                        // 单条时正文照旧。handle_message 内部照常走 pending/添加任务语义。
                         let merged = if new.len() == 1 {
                             wake_text("comment", &new[0].text)
                         } else {
@@ -210,13 +492,31 @@ pub fn run_aggregator(store: Store, alive: Arc<AtomicBool>) {
                                 wake_text("comment", &new.last().unwrap().text)
                             )
                         };
-                        // 旁路 2：多条评论合并时也要拦 9。整批不逐条 wake，
-                        // 只发一条 lead 汇总（水位已 advance，不会重放）。
                         if new.iter().any(|x| is_aggregate_nine(&x.text)) {
                             handle_aggregate_nine(&store, &c.project_id);
                             continue;
                         }
-                        // wake 写一次：第一条 handle 带合并文案，其余传空串跳过 wake。
+                        if let Some((tag, binding)) = &target.child {
+                            for x in &new {
+                                let action = parse_reply(&x.text).0.event_tag();
+                                events::append(&store.root, &c.task_id, "comment", &x.text, &action);
+                            }
+                            let last = new.last().unwrap().text.clone();
+                            let action = parse_reply(&last).0.event_tag();
+                            write_wake_request(
+                                &store.root,
+                                &c.task_id,
+                                &wake_text("comment", &last),
+                                &action,
+                            );
+                            let reply = if new.len() == 1 {
+                                last
+                            } else {
+                                format!("（{} 条新评论）{}", new.len(), last)
+                            };
+                            notify_child_reply_to_lead(&store, tag, binding, &reply);
+                            continue;
+                        }
                         for (i, x) in new.iter().enumerate() {
                             let w = if i == 0 { Some(merged.as_str()) } else { Some("") };
                             handle_message(&store, c, &x.text, "comment", w);
@@ -225,12 +525,9 @@ pub fn run_aggregator(store: Store, alive: Arc<AtomicBool>) {
                 }
             }
         }
-
         // 心跳超时回收已取消：不再 beat 保活，running 任务不会因"掉线"被回滚。
-
-        std::thread::sleep(std::time::Duration::from_secs(MAIL_POLL_SECS));
+        std::thread::sleep(std::time::Duration::from_secs(COMMENT_POLL_SECS));
     }
-    // 退出时 LOGOUT：imap drop 时连接自然关闭，显式 LOGOUT 交给 ImapSession drop。
 }
 
 // 「添加一个任务」确认态：ask 只改状态、不改变这条回复的语义，
@@ -308,7 +605,7 @@ fn match_marker(c: &Claim, subject: &str, body: &str) -> Option<String> {
 }
 
 // 从回信主题/正文里抓 [TB <task_id>]；折叠空白的 marker 也算。
-fn extract_task_marker(subject: &str, body: &str) -> Option<String> {
+pub(crate) fn extract_task_marker(subject: &str, body: &str) -> Option<String> {
     let find = |text: &str| -> Option<String> {
         let compact = text.chars().filter(|c| !c.is_whitespace()).collect::<String>();
         let start = compact.find("[TB")? + 3;
@@ -322,7 +619,7 @@ fn extract_task_marker(subject: &str, body: &str) -> Option<String> {
     find(subject).or_else(|| find(body))
 }
 
-fn task_id_from_marker(marker: &str) -> &str {
+pub(crate) fn task_id_from_marker(marker: &str) -> &str {
     marker
         .trim_start_matches("[TB ")
         .trim_end_matches(']')
@@ -951,5 +1248,76 @@ mod tests {
         std::fs::write(dir.join("waits").join("t-z-0.session"), "session-test-123").unwrap();
         assert!(!dir.join("wakes").join("session-test-123.json").exists());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn task_sub_request_parses_and_validates() {
+        let raw = br#"{"tag":"a7","title":" T ","brief":" B ","project":"p1","sessionId":" root-1 "}"#;
+        let req = parse_task_sub_request(raw).unwrap();
+        assert_eq!(req.tag, "a7");
+        assert_eq!(req.title, "T");
+        assert_eq!(req.brief, "B");
+        assert_eq!(req.project.as_deref(), Some("p1"));
+        assert_eq!(req.session_id.as_deref(), Some("root-1"));
+        let legacy = parse_task_sub_request(br#"{"tag":"a1","title":"t","brief":"b"}"#).unwrap();
+        assert_eq!(legacy.session_id, None);
+        assert!(parse_task_sub_request(br#"{"tag":"z1","title":"t","brief":"b"}"#).is_err());
+        assert!(parse_task_sub_request(br#"{"tag":"a1","title":"","brief":"b"}"#).is_err());
+    }
+
+    #[test]
+    fn task_sub_loopback_and_token_checks() {
+        let ok: std::net::SocketAddr = "127.0.0.1:1234".parse().unwrap();
+        let v6: std::net::SocketAddr = "[::1]:1234".parse().unwrap();
+        let lan: std::net::SocketAddr = "10.0.0.1:1234".parse().unwrap();
+        assert!(loopback_peer(&ok));
+        assert!(loopback_peer(&v6));
+        assert!(!loopback_peer(&lan));
+        assert!(loopback_host("127.0.0.1:51403"));
+        assert!(loopback_host("[::1]:51403"));
+        assert!(loopback_host("localhost"));
+        assert!(!loopback_host("example.com"));
+
+        let mut headers = HashMap::new();
+        headers.insert("x-tba-bridge-token".to_string(), "secret".to_string());
+        assert!(header_eq(&headers, "x-tba-bridge-token", "secret"));
+        assert!(!header_eq(&headers, "x-tba-bridge-token", "wrong"));
+    }
+
+    #[test]
+    fn task_sub_response_and_endpoint_key_match_bridge() {
+        let value = serde_json::to_value(task_sub_response("task-9", "a9")).unwrap();
+        assert_eq!(value["task_id"], "task-9");
+        assert_eq!(value["tag"], "a9");
+        assert_eq!(value.as_object().unwrap().len(), 2);
+        // JS 侧 taskSubKey 用同一套 FNV-1a，换实现会让 bridge 找不到端口。
+        assert_eq!(task_sub_key("D:\\dev\\mcp"), "a25e4ef4e9ac9374");
+
+        let dir = tmpdir("task-sub-endpoint");
+        let path = task_sub_endpoint_path(&dir, "D:\\dev\\mcp");
+        let endpoint = TaskSubEndpoint {
+            cwd: "D:\\dev\\mcp".into(),
+            pid: 42,
+            port: 51404,
+            nonce: "n-1".into(),
+            started_at: "now".into(),
+        };
+        write_task_sub_endpoint(&path, &endpoint).unwrap();
+        let saved: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["port"], 51404);
+        assert_eq!(saved["nonce"], "n-1");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn task_sub_existing_tag_binding_is_reused() {
+        let store = tmp_store("task-sub-idempotent");
+        store.set_tag_binding("a7", "task-existing", "lead-1", "p1").unwrap();
+        let binding = store.tag_binding_for_session("a7", "lead-1").unwrap();
+        assert_eq!(binding.task_id, "task-existing");
+        // 落盘后再读一次，保证重复 POST 跨请求/跨进程也能拿到同一个 task_id。
+        let reopened = Store { root: store.root.clone() };
+        assert_eq!(reopened.tag_binding_for_session("a7", "lead-1").unwrap().task_id, "task-existing");
     }
 }
