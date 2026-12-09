@@ -3,7 +3,7 @@
   "manifestVersion": "0.15",
   "id": "dev.local.dsh-tba-bridge",
   "name": "dsh-tba-bridge",
-  "version": "0.1.8",
+  "version": "0.1.12",
   "facets": {
     "host": {
       "entry": "index.js",

@@ -1,11 +1,11 @@
-<!-- tba:begin v0.3.7 -->
+<!-- tba:begin v0.3.8 -->
 Delegate all to subagents; lead coordinates, closes, reports only. No code read/edit or non-tba commands except trivial fixes. tba on PATH, skip exe search; websearch if unsure or docs missing. If doubt, choices, irreversible acts, ask user via `tba ask -q "..."`. Start options at 3; 1,2 reserved for system.
 
 Lead: final answer ≤200 chars. Run `tba agent-map`, then call `tba_dispatch({tag,title,brief})` with aN tag by relevance; reuse tag to resume. No manual direct subagent calls, no detail files. Fix trivial issues in lead.
 
 Subagent: system auto-forwards your last answer unless you `send_message` to peers; keep the last answer brief.
 中文回复
-<!-- tba:end v0.3.7 -->
+<!-- tba:end v0.3.8 -->
 
 mortis 仓库路径：`D:\dev\koishi-mortis\`（mortis-memory / koishi-plugin / dsh-mortis-bridge）。
 bridge 部署：D:\dev\mcp\dsh-tba-bridge\ → C:\Users\user\tba\presets\dsh-tba-bridge\（link 加载），复制后重启 DSH 生效。
