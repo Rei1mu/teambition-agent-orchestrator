@@ -16,8 +16,9 @@
  * @module index.js
  */
 
-import { mkdirSync, writeFileSync, appendFileSync, existsSync, readFileSync, chmodSync, lstatSync, realpathSync } from 'node:fs'
+import { mkdirSync, writeFileSync, appendFileSync, existsSync, readFileSync, readdirSync, chmodSync, lstatSync, realpathSync } from 'node:fs'
 import { basename, delimiter, dirname, join, resolve } from 'node:path'
+import { pathToFileURL } from 'node:url'
 import { homedir } from 'node:os'
 import { randomUUID } from 'node:crypto'
 import { spawn, spawnSync } from 'node:child_process'
@@ -48,12 +49,21 @@ export function tbaProjectBinding(cwd) {
   return ''
 }
 
-// tba 模式预设的会话：meta.agentPreset 命中当前 lead 预设（默认 tbaptc）即算。
-// 会话尚未写 meta 时，父会话/同项目根会话也可能带该标记；这里只认显式 meta，避免误伤普通会话。
+// tba 模式预设的会话：DSH 的 SessionHeader.agentPreset 是权威字段；
+// 兼容旧 meta / header.meta / 顶层写法。只认显式标记，避免误伤普通会话。
+export function agentPresetOfSession(session) {
+  return String(
+    session?.meta?.agentPreset
+    ?? session?.header?.meta?.agentPreset
+    ?? session?.header?.agentPreset
+    ?? session?.agentPreset
+    ?? ''
+  ).trim()
+}
+
 export function isTbaModeSession(session, config = {}) {
   if (isSubagentSession(session)) return false
-  const meta = session?.meta ?? session?.header?.meta ?? {}
-  const preset = String(meta.agentPreset ?? session?.agentPreset ?? '').trim()
+  const preset = agentPresetOfSession(session)
   const expected = String(config?.leadAgentPreset ?? 'tbaptc').trim() || 'tbaptc'
   return preset === expected || preset.toLowerCase().includes('tba')
 }
@@ -77,6 +87,73 @@ export function ensureTbaRefresh(session, config = {}, diag = () => {}) {
     return result.status === 0
   } catch (error) {
     diag({ phase: 'tba-refresh-failed', cwd, error: String(error?.message ?? error) })
+    return false
+  }
+}
+
+// 每会话入口：检查工作区 AGENTS.md（大小写兼容）的 tba 生成段版本。
+// 生成器以 CARGO_PKG_VERSION 同时写 begin/end 两行；tba --version 同源，作为当前版本。
+function agentsFilePath(cwd) {
+  try {
+    for (const entry of readdirSync(cwd, { withFileTypes: true })) {
+      if (entry.isFile() && entry.name.toLowerCase() === 'agents.md') return join(cwd, entry.name)
+    }
+  } catch {}
+  return ''
+}
+
+export function agentsMarkVersions(cwd) {
+  const path = agentsFilePath(cwd)
+  if (!path) return { begin: '', end: '' }
+  try {
+    const text = readFileSync(path, 'utf8')
+    return {
+      begin: text.match(/<!--\s*tba:begin\s+v([^\s>]+)\s*-->/i)?.[1] ?? '',
+      end: text.match(/<!--\s*tba:end\s+v([^\s>]+)\s*-->/i)?.[1] ?? '',
+    }
+  } catch {
+    return { begin: '', end: '' }
+  }
+}
+
+export function agentsMarkMatches(marks, version) {
+  return !!version && marks?.begin === version && marks?.end === version
+}
+
+function tbaGeneratorVersion() {
+  try {
+    const result = spawnSync('tba', ['--version'], {
+      windowsHide: true, timeout: 5000, encoding: 'utf8',
+    })
+    const out = String(result.stdout ?? '') + String(result.stderr ?? '')
+    return out.match(/\btba(?:-cli)?\s+v?(\d+(?:\.\d+)+)/i)?.[1] ?? ''
+  } catch {
+    return ''
+  }
+}
+
+// tba 模式预设的每次会话入口：版本不符才 refresh，绝不碰 .tba 绑定。
+export function ensureAgentsMarkCurrent(session, config = {}, diag = () => {}) {
+  if (!session || isSubagentSession(session) || !isTbaModeSession(session, config)) return false
+  const cwd = sessionCwd(session)
+  if (!cwd) return false
+  const current = tbaGeneratorVersion()
+  if (!current) {
+    diag({ phase: 'tba-agents-version-unknown', cwd })
+    return false
+  }
+  const marks = agentsMarkVersions(cwd)
+  if (agentsMarkMatches(marks, current)) return false
+  try {
+    const result = spawnSync('tba', ['refresh'], {
+      cwd, windowsHide: true, timeout: 15000, encoding: 'utf8',
+    })
+    diag({ phase: 'tba-agents-refresh', cwd,
+      from: marks.begin + '/' + marks.end, to: current,
+      status: result.status, error: result.error ? String(result.error.message) : '' })
+    return result.status === 0
+  } catch (error) {
+    diag({ phase: 'tba-agents-refresh-failed', cwd, error: String(error?.message ?? error) })
     return false
   }
 }
@@ -136,61 +213,138 @@ export function modelSelectionFromEvents(events) {
   return null
 }
 
-async function inheritedLeadModelSelection(ctx, cwd, diag) {
-  if (!cwd) return null
-  const registry = ctx.get?.('workspaceRegistry') ?? ctx.workspaceRegistry
-  const workspace = registry?.resolveByPath ? await registry.resolveByPath(cwd) : undefined
-  const ids = Array.isArray(workspace?.sessionIds) ? workspace.sessionIds : []
-  if (!ids.length) return null
-  const sessions = ctx.get?.('sessions') ?? ctx.sessions
-  const projections = ctx.get?.('sessionProjections') ?? ctx.sessionProjections
-  for (const id of [...ids].reverse()) {
-    const session = sessions?.get?.(id)
-    if (!session) continue
-    try {
-      const snapshot = projections?.snapshot?.(session, new Set(['modelSelection']))
-      const selection = normalizeModelSelection(snapshot?.values?.modelSelection ?? snapshot?.modelSelection)
-      if (selection) return selection
-    } catch {}
+// Schemastery volatile 字段在运行时是一个带 get() 的稳定引用；设置页写入后
+// 同一个引用会更新。普通对象/测试桩保持原样，避免调用方关心两种形态。
+export function plainConfigValue(value) {
+  if (value && typeof value.get === 'function') return plainConfigValue(value.get())
+  if (Array.isArray(value)) return value.map(plainConfigValue)
+  if (value && typeof value === 'object') {
+    return Object.fromEntries(Object.entries(value).map(([key, child]) => [key, plainConfigValue(child)]))
   }
-  const persistence = ctx.get?.('sessionPersistence') ?? ctx.sessionPersistence
-  for (const id of [...ids].reverse()) {
-    try {
-      const handle = await persistence?.open?.(id, 'read')
-      if (!handle) continue
-      try {
-        const result = await handle.read()
-        const selection = modelSelectionFromEvents(result?.events)
-        if (selection) return selection
-      } finally {
-        await handle.close?.()
-      }
-    } catch (error) {
-      diag({ phase: 'lead-model-inherit-read-failed', sessionId: id, error: String(error?.message ?? error) })
-    }
-  }
-  return null
+  return value
 }
 
-export async function resolveLeadAgentOptions(ctx, config = {}, cwd = '', diag = () => {}) {
-  const base = config && typeof config === 'object' ? { ...(config.agentOptions ?? {}) } : {}
-  const finish = (selection, source) => {
-    diag({ phase: 'lead-agent-options', source, provider: selection?.provider ?? '', model: selection?.model ?? '' })
-    return selection ? { ...base, ...selection } : base
+// 从 DSH 设置里取模型；未提供就不注入模型，绝不从当前会话/历史/default 兜底。
+// 新版设置页写九个 primitive volatile 字段（含 tbaptc_local 自选模型）；旧嵌套对象仅作读取兼容。
+export function configuredModelOptions(config, key) {
+  const prefix = key === 'wakeModel' ? 'wake' : key === 'localModel' ? 'local' : 'dispatch'
+  const flat = normalizeModelSelection({
+    provider: plainConfigValue(config?.[`${prefix}Provider`]),
+    model: plainConfigValue(config?.[`${prefix}ModelId`]),
+    reasoningEffort: plainConfigValue(config?.[`${prefix}Effort`]),
+  })
+  if (flat) return flat
+  const legacy = normalizeModelSelection(plainConfigValue(config?.[key]))
+  return legacy ? { ...legacy } : undefined
+}
+
+// 派活模型按显式预设选择：tbaptc_local 用「自选模型」，其它预设仍用派活模型。
+export function dispatchModelKey(presetId = '') {
+  return String(presetId || '').trim() === 'tbaptc_local' ? 'localModel' : 'dispatchModel'
+}
+
+export function dispatchAgentOptions(config, presetId = '') {
+  return configuredModelOptions(config, dispatchModelKey(presetId)) || undefined
+}
+
+// 设置页 GET 的完整值：primitive volatile 字段是写入权威，嵌套对象只供兼容读取。
+export const SETTING_KEYS = ['wakeProvider', 'wakeModelId', 'wakeEffort', 'dispatchProvider', 'dispatchModelId', 'dispatchEffort', 'localProvider', 'localModelId', 'localEffort']
+export function settingValuesFromConfig(current) {
+  const source = plainConfigValue(current) ?? {}
+  const values = Object.fromEntries(SETTING_KEYS.map((key) => [key, typeof source[key] === 'string' ? source[key] : '']))
+  for (const key of ['wakeModel', 'dispatchModel', 'localModel']) {
+    const selection = configuredModelOptions(source, key)
+    if (selection) values[key] = { provider: selection.provider, model: selection.model }
   }
-  if (base.provider && base.model) return finish(null, 'config')
+  return values
+}
 
-  // DSH 当前选择（UI 里选过的模型 / agent-default-model 当前值）优先于工作区历史会话。
-  const current = ctx.get?.('agentDefaultModel') ?? ctx.agentDefaultModel
-  const currentSelection = normalizeModelSelection(current?.currentSelection?.())
-  if (currentSelection) return finish(currentSelection, 'current')
+// 把 DSH llm 注册表读到的 provider/model 拍平成设置页选项；失败按 provider 单独回报。
+export function normalizeAvailableModels(entries = []) {
+  const models = []
+  const failures = []
+  const seen = new Set()
+  const sep = String.fromCharCode(0)
+  for (const entry of Array.isArray(entries) ? entries : []) {
+    const provider = String(entry?.provider ?? '').trim()
+    if (!provider) continue
+    if (entry?.error !== undefined) {
+      failures.push({ provider, message: String(entry.error) })
+      continue
+    }
+    const model = String(entry?.model ?? entry?.id ?? '').trim()
+    if (!model) continue
+    const key = provider + sep + model
+    if (seen.has(key)) continue
+    seen.add(key)
+    const name = String(entry?.name ?? '').trim()
+    const row = { provider, model, label: provider + '/' + model }
+    if (name) row.name = name
+    models.push(row)
+  }
+  return { models, failures }
+}
 
-  const inherited = await inheritedLeadModelSelection(ctx, cwd, diag)
-  if (inherited) return finish(inherited, 'inherited')
+// 与 DSH GUI 的模型目录同源：llm.listProviders() + llm.listModels(provider.id)。
+// 单独 provider 失败不拖累其它 provider，界面按 failures 展示。
+export async function listAvailableModels(ctx, diag = () => {}) {
+  const scopes = [ctx, ctx?.root]
+  let llm
+  for (const scope of scopes) {
+    try { llm = scope?.llm ?? scope?.get?.('llm') } catch {}
+    if (llm) break
+  }
+  if (!llm || typeof llm.listProviders !== 'function' || typeof llm.listModels !== 'function') {
+    throw new Error('DSH llm service unavailable')
+  }
+  const providers = llm.listProviders() ?? []
+  const entries = []
+  for (const provider of providers) {
+    const id = String(provider?.id ?? '').trim()
+    if (!id) continue
+    try {
+      const models = (await llm.listModels(id)) ?? []
+      for (const model of models) {
+        entries.push({ provider: id, model: model?.id, name: model?.name })
+      }
+    } catch (error) {
+      entries.push({ provider: id, error: String(error?.message ?? error) })
+    }
+  }
+  const catalog = normalizeAvailableModels(entries)
+  diag({ phase: 'models-listed', providers: providers.length,
+    models: catalog.models.length, failures: catalog.failures.length })
+  return catalog
+}
 
-  // 服务不可用时仍尝试静态配置对象；正常情况下 currentSelection() 已覆盖它。
-  const fallback = normalizeModelSelection(config?.defaultAgentOptions ?? config?.agentOptions)
-  return finish(fallback, 'default')
+// 设置页下拉写入：provider/model 来自 DSH catalog；推理强度固定默认（空串）。
+// primitive volatile 字段是 DSH 设置服务的写入通道，嵌套对象同步保留 wakeModel/dispatchModel/localModel。
+export function modelSelectionPatch(kind, selection) {
+  const prefix = kind === 'wake' ? 'wake' : kind === 'local' ? 'local' : 'dispatch'
+  const provider = String(selection?.provider ?? '').trim()
+  const model = String(selection?.model ?? '').trim()
+  if (!provider || !model) return null
+  const patch = {}
+  patch[prefix + 'Provider'] = provider
+  patch[prefix + 'ModelId'] = model
+  patch[prefix + 'Effort'] = ''
+  patch[prefix + 'Model'] = { provider, model, reasoningEffort: '' }
+  return patch
+}
+
+export function resolveLeadAgentOptions(ctx, config = {}, cwd = '', diag = () => {}, presetId = '') {
+  const base = config && typeof config === 'object' ? { ...(config.agentOptions ?? {}) } : {}
+  // 模型只由预设对应的设置决定；agentOptions 里的模型字段不算配置来源。
+  delete base.provider
+  delete base.model
+  delete base.reasoningEffort
+  delete base.effort
+  // tbaptc_local 的唤醒走「自选模型」；其余预设（含 tbaptc）保持 wakeModel 不变。
+  const modelKey = String(presetId ?? '').trim() === 'tbaptc_local' ? 'localModel' : 'wakeModel'
+  const selection = configuredModelOptions(config, modelKey)
+  diag({ phase: 'lead-agent-options', source: selection ? `config:${modelKey}` : 'none',
+    provider: selection?.provider ?? '', model: selection?.model ?? '' })
+  return selection ? { ...base, ...selection } : base
 }
 
 export async function resolveLeadPreset(ctx, id = 'tbaptc') {
@@ -404,6 +558,23 @@ function parseDispatchTaskId(prompt) {
   const text = typeof prompt === 'string' ? prompt.trim() : ''
   const m = text.match(/^DISPATCH\s+a\d+\s+([^\s]+)/)
   return m ? m[1] : ''
+}
+
+// 设置页入口不可见时的可靠后备：/tba model 直接写 profile，配置仍持久。
+export function parseModelSettingCommand(rawInput) {
+  const parts = String(rawInput ?? '').trim().split(/\s+/).filter(Boolean)
+  if (parts[0] !== 'model') return null
+  const [, kind, provider, model, effort] = parts
+  if ((kind !== 'wake' && kind !== 'dispatch' && kind !== 'local') || !provider || !model) return null
+  return {
+    kind,
+    values: {
+      [`${kind}Provider`]: provider,
+      [`${kind}ModelId`]: model,
+      [`${kind}Effort`]: effort ?? '',
+    },
+    summary: { provider, model },
+  }
 }
 
 // 取一个二级小节正文（到下一个二级标题为止）。
@@ -629,6 +800,8 @@ export function createSubagentFinalRecorder({ wakeFn = async () => false, replyF
   // smsg 主动消息：按 child session 记最后一个显式 smsg(final)，与「最后一句」解耦。
   const smsgs = new Map()
   const written = new Set()
+  // 本轮 send_message(relay) 的子代理：last answer 不再自动 wake 给 lead。
+  const sentThisTurn = new Set()
 
   const remember = (ids, taskId, tag = '', leadSessionId = '', source = '') => {
     const id = String(taskId ?? '').trim()
@@ -662,10 +835,24 @@ export function createSubagentFinalRecorder({ wakeFn = async () => false, replyF
     return null
   }
 
+  // relay 来源按 DSH 落盘判定，不看助手文本；只标记发起方 session。
+  const noteRelay = ({ agent, message }) => {
+    const src = message?.source
+    if (src?.kind !== 'agent-message' || src?.form !== 'relay') return false
+    const sender = String(src.senderSessionId ?? '').trim()
+    if (!sender) return false
+    sentThisTurn.add(sender)
+    return true
+  }
+
   const onSessionEvent = async (session, event) => {
     if (!isSubagentSession(session)) return false
     const key = String(session?.id ?? '').trim()
     if (!key) return false
+    let sentRelay = false
+    if (event?.type === 'turn/end') {
+      sentRelay = sentThisTurn.delete(key)
+    }
     if (event?.type === 'assistant/message') {
       const text = assistantTextOf(event.data?.message)
       if (text) {
@@ -686,7 +873,9 @@ export function createSubagentFinalRecorder({ wakeFn = async () => false, replyF
     const mark = [key, rec?.taskId ?? '', rec?.leadSessionId ?? '', explicit ? explicit.smsg : answer].join('|')
     const dup = written.has(mark)
     if ((!explicit && !answer) || !rec || dup) {
-      diag({ phase: 'final-answer-skip', sessionId: key, hasAnswer: !!answer, hasSmsg: !!explicit, hasTask: !!rec, duplicate: dup })
+      diag(rec || explicit
+        ? { phase: 'final-answer-skip', sessionId: key, hasAnswer: !!answer, hasSmsg: !!explicit, hasTask: !!rec, duplicate: dup }
+        : { phase: 'final-answer-native', sessionId: key })
       return false
     }
     if (written.size > 1000) written.clear()
@@ -726,6 +915,10 @@ export function createSubagentFinalRecorder({ wakeFn = async () => false, replyF
       diag({ phase: 'smsg-missing', sessionId: key, tag: rec.tag, taskId: rec.taskId })
       return false
     }
+    if (sentRelay) {
+      diag({ phase: 'final-answer-skipped-sendmsg', sessionId: key, tag: rec.tag, taskId: rec.taskId })
+      return false
+    }
     // dispatch 时记下的 root sid 优先；手动派活没记到再按 parentSession 找根。
     const leadSessionId = rec.leadSessionId || String(rootSessionFor(session) ?? '').trim()
     if (!leadSessionId) {
@@ -745,13 +938,13 @@ export function createSubagentFinalRecorder({ wakeFn = async () => false, replyF
     }
   }
 
-  return { remember, find, onSessionEvent, tasks, drafts }
+  return { remember, find, noteRelay, onSessionEvent, tasks, drafts }
 }
 
 // lead 会话用量：DSH 投影缓存 tokenUsage.totals -> 与 UI 同款费用/积分，
 // 由 tba lead-usage 写进 lead task 备注最后一行。只跟 root 会话走。
 // 写的是「本轮增量」不是会话累计总量：按 DSH_SESSION_ID 分别记上次上报快照，
-// 本次 = 当前 totals - 该会话上次快照（新会话从 0 起），各会话互不串账。
+// 本次 = 当前 totals - 该会话上次快照（新会话从 0 起，重启后从 tba data 恢复），各会话互不串账。
 function dshProfileDir() {
   if (process.env.DSH_PROFILE_DIR) return resolve(process.env.DSH_PROFILE_DIR)
   return join(homedir(), '.dsh')
@@ -803,33 +996,60 @@ export function formatLeadUsageLine(usage, leadLabel = 'leadN') {
   return `${leadLabel} ${formatCompactTokens(total)} ￥${cost}/${credits}`
 }
 
-// 每个 DSH_SESSION_ID 独立记一份「上次已上报的累计快照」。新会话没有快照 = 从 0 起，
-// 插件重启也会清空快照（下一轮按该会话当前累计重新起账），绝不拿全局累计当本轮用量。
-const leadUsageBaselines = new Map()
+// 每个 DSH_SESSION_ID 独立记一份「上次已上报的累计快照」，落盘到 tba data。
+// 新会话没有快照 = 从 0 起；插件重启后从文件恢复，绝不把上一轮累计当本轮用量。
+function leadUsageBaselinesPath() {
+  return join(tbaDataDir(), 'lead-usage-baselines.json')
+}
 
 function usageBuckets(usage) {
+  const count = (value) => Number.isFinite(value) && value > 0 ? Math.floor(value) : 0
   return {
-    uncachedInputTokens: usage?.uncachedInputTokens || 0,
-    cacheReadTokens: usage?.cacheReadTokens || 0,
-    cacheWriteTokens: usage?.cacheWriteTokens || 0,
-    outputTokens: usage?.outputTokens || 0,
+    uncachedInputTokens: count(usage?.uncachedInputTokens),
+    cacheReadTokens: count(usage?.cacheReadTokens),
+    cacheWriteTokens: count(usage?.cacheWriteTokens),
+    outputTokens: count(usage?.outputTokens),
   }
 }
 
-// 本轮用量 = 当前累计 - 该会话上次上报累计；写备注前先把快照推进到当前累计。
+function loadLeadUsageBaselines() {
+  const rows = new Map()
+  try {
+    const value = JSON.parse(readFileSync(leadUsageBaselinesPath(), 'utf8'))
+    for (const [key, row] of Object.entries(value || {})) {
+      if (!key || !row || typeof row !== 'object') continue
+      rows.set(String(key), usageBuckets(row))
+    }
+  } catch {}
+  return rows
+}
+
+function saveLeadUsageBaselines(rows) {
+  try {
+    const file = leadUsageBaselinesPath()
+    mkdirSync(dirname(file), { recursive: true })
+    const value = {}
+    for (const [key, buckets] of rows) value[key] = usageBuckets(buckets)
+    writeFileSync(file, JSON.stringify(value))
+  } catch {}
+}
+
+// 本轮用量 = 当前累计 - 该会话上次上报累计；快照落盘，重启后从文件续账。
 // 缓存回退/重置时增量按 0 兜底，不写负数。返回 null 表示本轮无新增 token。
 export function roundUsageForSession(sessionId, totals) {
   if (!totals) return null
   const key = safeSessionFile(sessionId)
+  const baselines = loadLeadUsageBaselines()
   const now = usageBuckets(totals)
-  const prev = leadUsageBaselines.get(key) ?? usageBuckets(null)
+  const prev = baselines.get(key) ?? usageBuckets(null)
   const delta = {
     uncachedInputTokens: Math.max(0, now.uncachedInputTokens - prev.uncachedInputTokens),
     cacheReadTokens: Math.max(0, now.cacheReadTokens - prev.cacheReadTokens),
     cacheWriteTokens: Math.max(0, now.cacheWriteTokens - prev.cacheWriteTokens),
     outputTokens: Math.max(0, now.outputTokens - prev.outputTokens),
   }
-  leadUsageBaselines.set(key, now)
+  baselines.set(key, now)
+  saveLeadUsageBaselines(baselines)
   const roundTotal = delta.uncachedInputTokens + delta.cacheReadTokens
     + delta.cacheWriteTokens + delta.outputTokens
   return roundTotal > 0 ? delta : null
@@ -1207,7 +1427,7 @@ export async function createLeadSession(ctx, config, { cwd, sessionId, leadN, pr
   const n = Number(leadN)
   const title = leadSessionTitle(Number.isInteger(n) && n > 0 ? n : '?', String(project ?? '').trim(), cwd)
   const preset = await resolveLeadPreset(ctx, agentPreset || config?.leadAgentPreset || 'tbaptc')
-  const agentOptions = await resolveLeadAgentOptions(ctx, config, cwd, diag)
+  const agentOptions = await resolveLeadAgentOptions(ctx, config, cwd, diag, preset.agentPreset)
   try {
     let handle
     try { handle = await agents.resume({ resumeSessionId: sid, agentOptions }) } catch {
@@ -1287,8 +1507,12 @@ const CLEAR_PATH = '/tba-bridge/clear'
 const CREATE_SESSION_PATH = '/tba-bridge/session/create'
 // mortis memory 读本轮 lead 备注：GET /tba-bridge/note?sessionId=<sid>
 const NOTE_PATH = '/tba-bridge/note'
+// Web GUI 设置分区自有读写通道；不依赖 DSH settings 是否服务本 entry。
+const SETTINGS_PATH = '/tba-bridge/settings'
+// 点击「获取可用模型」时从 DSH 实时 llm 注册表读取 provider/model。
+const MODELS_PATH = '/tba-bridge/models'
 const CLEAR_SUMMARY_TEXT = '[tba-clear] 历史已按固定模板截断；本次未调用 LLM 摘要。'
-const CLEAR_COMMAND_USAGE = 'Usage: /tba clear'
+const CLEAR_COMMAND_USAGE = 'Usage: /tba clear | /tba model wake|dispatch <provider> <model> [reasoningEffort]'
 const MAX_BODY_BYTES = 64 * 1024
 // 自动 compact：上下文压力 >=75% 且冷却 3 个已完成轮次后，在 root/lead turn/end 触发。
 const AUTO_COMPACT_RATIO = 0.75
@@ -1390,14 +1614,26 @@ function isSubagentSettlementNotice(message) {
   if (message?.source?.form !== 'notice') return false
   // DSH 子代理结算 notice（dsh-subagent createSettlementMessage）：正文首块固定
   // "Background subagent …"，source.kind=subagent-settled / form=notice。
-  // 只静音结算本体；send_message 的 agent-message relay（form=relay）照常唤醒。
+  // 只静音 TBA 任务映射的结算本体；原生/非 tba 子代理的 notice 是 DSH 的正常
+  // final 回传，必须留给 lead。send_message 的 relay（form=relay）也照常唤醒。
   return message.source.kind === 'subagent-settled'
 }
 
-// 快路径：把四个投递入口包在实例与原型上，子代理结算 notice 进不了 inbox。
+let settlementNoticeGate = () => true
+// 由 apply 在 finalRecorder 就绪后安装：只有 TBA 任务映射命中的子代理才静音。
+export function registerSettlementNoticeGate(predicate) {
+  settlementNoticeGate = typeof predicate === 'function' ? predicate : () => true
+}
+
+export function shouldSuppressSettlementNotice(message) {
+  if (!isSubagentSettlementNotice(message)) return false
+  try { return settlementNoticeGate(message) !== false } catch { return true }
+}
+
+// 快路径：把四个投递入口包在实例与原型上，TBA 子代理结算 notice 进不了 inbox。
 // 只包 send 不够：followup/steer/inject 在原型上直接调 this.send，绕开实例上的 send。
 const SUBAGENT_SETTLEMENT_FILTER_ENTRY = Symbol.for('dsh-tba-bridge.subagent-settlement-notice')
-function installSubagentSettlementFilter(agent, diag = () => {}) {
+export function installSubagentSettlementFilter(agent, diag = () => {}) {
   if (!agent) return
   // clear/resume 会把同一会话换成新的 agent 实例；只包实例会漏掉新对象。
   // 实例 + 原型都包：原型保证之后新建/替换的 agent 也走同一拦截器。
@@ -1415,8 +1651,11 @@ function installSubagentSettlementFilter(agent, diag = () => {}) {
       methods[name] = original
       target[name] = function (...args) {
         if (isSubagentSettlementNotice(args[0])) {
-          diag({ phase: 'subagent-settled-dropped-fast', agentId: this?.id, method: name, messageId: args[0]?.id, kind: args[0]?.source?.kind })
-          return
+          if (shouldSuppressSettlementNotice(args[0])) {
+            diag({ phase: 'subagent-settled-dropped-fast', agentId: this?.id, method: name, messageId: args[0]?.id, kind: args[0]?.source?.kind })
+            return
+          }
+          diag({ phase: 'subagent-settled-native-kept', agentId: this?.id, method: name, messageId: args[0]?.id })
         }
         return original.apply(this, args)
       }
@@ -1450,6 +1689,77 @@ function canonicalize(value) {
 export const name = 'dsh-tba-bridge'
 export const inject = ['agents', 'subagents', 'commands', 'tools', 'workingDirectory']
 
+// schemastery 由 DSH profile 提供；link 安装的 bundle 可能解析不到裸包名，
+// 于是按 DSH_PROFILE_DIR 兜一层绝对路径。本地无 DSH 时用最小同形 stub 让单测可跑。
+async function loadSchema() {
+  try { return (await import('@deepseek-ai/schemastery')).default } catch {}
+  // 必须与 DSH 自己的 dsh-settings 使用同一份 schemastery；profile 里那份版本不同，
+  // schema 信封/volatile 引用可能与设置服务不互认。
+  const install = String(process.env.DSH_INSTALL_DIR ?? '').trim()
+  if (install) {
+    try {
+      const entry = join(install, '..', 'schemastery', 'lib', 'index.mjs')
+      return (await import(pathToFileURL(entry).href)).default
+    } catch {}
+  }
+  const profile = String(process.env.DSH_PROFILE_DIR ?? '').trim()
+  if (profile) {
+    try {
+      const entry = join(profile, 'node_modules', '@deepseek-ai', 'schemastery', 'lib', 'index.mjs')
+      return (await import(pathToFileURL(entry).href)).default
+    } catch {}
+  }
+  // 测试用 stub 必须实现 Standard Schema 接口，否则 DSH cordis 调用
+  // Config["~standard"].validate() 会抛 Cannot read properties of undefined (reading 'validate')。
+  const node = (type) => {
+    const schema = {
+      type,
+      meta: {},
+      [Symbol.for('schemastery')]: true,
+      get ['~standard']() {
+        return { version: 1, vendor: 'stub', validate: (value) => ({ value }) }
+      },
+      default(value) { this.meta.default = value; return this },
+      volatile() { this.meta.volatile = true; return this },
+      description(text) { this.meta.description = text; return this },
+    }
+    return schema
+  }
+  return { any: () => node('any'), string: () => node('string'), array: (inner) => Object.assign(node('array'), { inner }),
+    dict: (inner) => Object.assign(node('dict'), { inner }), object: (dict) => Object.assign(node('object'), { dict }) }
+}
+
+const z = await loadSchema()
+
+// DSH 设置页里的两个独立模型选择：只作用于 bridge 自己的 wake/dispatch，
+// 不再读取 DSH 当前会话/工作区历史模型，和 mortis-memory 的模型解耦。
+// DSH 设置服务只识别 primitive volatile 字段；object 上的 volatile 不会进入
+// volatileForm 的可写投影。旧的嵌套 wakeModel/dispatchModel 仅作读取兼容。
+const legacyModelSchema = () => z.object({
+  provider: z.string().default('').description('Provider id, e.g. deepseek'),
+  model: z.string().default('').description('Model id'),
+  reasoningEffort: z.string().default('').description('Optional reasoning effort'),
+}).default({})
+
+export const Config = z.object({
+  leadRoots: z.array(z.string()).default(['D:\dev']),
+  leadAgentPreset: z.string().default('tbaptc'),
+  agentOptions: z.dict(z.any()).default({}),
+  defaultAgentOptions: z.dict(z.any()).default({}),
+  wakeModel: legacyModelSchema().description('Legacy nested wake model (read-only fallback)'),
+  dispatchModel: legacyModelSchema().description('Legacy nested dispatch model (read-only fallback)'),
+  localModel: legacyModelSchema().description('Custom model for tbaptc_local (read-only fallback)'),
+  wakeProvider: z.string().default('').volatile().description('Provider for remote wake / lead sessions'),
+  wakeModelId: z.string().default('').volatile().description('Model id for remote wake / lead sessions'),
+  wakeEffort: z.string().default('').volatile().description('Reasoning effort for remote wake / lead sessions'),
+  dispatchProvider: z.string().default('').volatile().description('Provider for dispatch / subagents'),
+  dispatchModelId: z.string().default('').volatile().description('Model id for dispatch / subagents'),
+  dispatchEffort: z.string().default('').volatile().description('Reasoning effort for dispatch / subagents'),
+  localProvider: z.string().default('').volatile().description('Provider for tbaptc_local wake / dispatch'),
+  localModelId: z.string().default('').volatile().description('Model id for tbaptc_local wake / dispatch'),
+  localEffort: z.string().default('').volatile().description('Reasoning effort for tbaptc_local wake / dispatch'),
+})
+
 export function apply(ctx, config = {}) {
   const logger = ctx.logger ?? console
   const dir = tbaDataDir()
@@ -1464,6 +1774,15 @@ export function apply(ctx, config = {}) {
     } catch {}
   }
   diag({ phase: 'started', mode: 'http' })
+  // 把 DSH 设置服务实际服务的命名空间写进诊断文件，便于确认 Config 是否被识别。
+  void Promise.resolve().then(async () => {
+    await ctx.root?.loader?.await?.()
+    const settings = ctx.get?.('settings') ?? ctx.settings
+    const namespaces = settings?.describe?.({ redactSecrets: true }).map((row) => String(row.ns))
+    diag({ phase: 'settings-namespaces', namespaces: Array.isArray(namespaces) ? namespaces : [] })
+  }).catch((error) => {
+    diag({ phase: 'settings-namespaces-failed', error: String(error?.message ?? error) })
+  })
   try {
     ctx.inject?.(['webApp'], (webCtx) => {
       const url = resolveAdvertisedUrl(webCtx)
@@ -1486,10 +1805,28 @@ export function apply(ctx, config = {}) {
   // 插件加载前就存在的 agent 也要装上：agent/created 不会再发一次，
   // 这正是旧实现漏掉「当前 agent」的那条路径。
   const agentRegistry = ctx.agents ?? ctx.get?.('agents')
-  for (const agent of agentRegistry?.list?.() ?? []) guardSubagentSettlement(agent)
-  ctx.on('agent/created', ({ agent }) => { guardSubagentSettlement(agent) }, { global: true })
+  const agentsMarkChecked = new WeakSet()
+  const checkAgentsMark = (session) => {
+    if (!session || agentsMarkChecked.has(session)) return
+    agentsMarkChecked.add(session)
+    try { ensureAgentsMarkCurrent(session, config, diag) } catch {}
+  }
+  for (const agent of agentRegistry?.list?.() ?? []) {
+    guardSubagentSettlement(agent)
+    checkAgentsMark(agent?.session)
+  }
+  ctx.on('agent/created', ({ agent }) => {
+    guardSubagentSettlement(agent)
+    checkAgentsMark(agent?.session)
+  }, { global: true })
+  let noteRelayFromRecorder = () => {}
   ctx.on('agent/inbox/inserted', ({ agent, message }) => {
+    noteRelayFromRecorder({ agent, message })
     if (!isSubagentSettlementNotice(message)) return
+    if (!shouldSuppressSettlementNotice(message)) {
+      diag({ phase: 'subagent-settled-native-kept-inbox', agentId: agent?.id, messageId: message?.id })
+      return
+    }
     try {
       agent?.inbox?.remove?.(message.id)
       logger.info?.(`dsh-tba-bridge: 摘掉子代理结算 notice ${agent?.id ?? '?'}/${message.id}`)
@@ -1521,10 +1858,12 @@ export function apply(ctx, config = {}) {
       return true
     },
   })
+  noteRelayFromRecorder = (payload) => finalRecorder.noteRelay(payload)
+  registerSettlementNoticeGate((message) => !!finalRecorder.find(message?.source?.senderSessionId))
 
   // mortis wake 的任务外分支：同名 aN 复用 sendMessage，没有才 startActivation。
   // phasePrefix 只影响 diag。
-  const activateBrief = async ({ sessionId, tag, taskId, title, brief, source = '', phasePrefix = 'dispatch' }) => {
+  const activateBrief = async ({ sessionId, tag, taskId, title, brief, source = '', phasePrefix = 'dispatch', presetId = '' }) => {
     const agents = ctx.agents ?? ctx.get?.('agents')
     const subagents = ctx.subagents ?? ctx.get?.('subagents')
     if (!agents || !subagents || typeof subagents.startActivation !== 'function') {
@@ -1566,6 +1905,13 @@ export function apply(ctx, config = {}) {
         diag({ phase: phasePrefix + '-reused', sessionId, taskId, tag, childId: targetId, source })
         return { status: 200, body: { ok: true, reused: true, name: tag, childId: targetId } }
       }
+      // tbaptc_local 的派活走同一个「自选模型」；其它预设仍用 dispatchModel。
+      // tba_dispatch 显式带调用会话 preset，避免根会话默认 tbaptc 误选派活模型。
+      const resolvedPreset = presetId || agentPresetOfSession(parent.session) || String(config?.leadAgentPreset ?? '').trim()
+      const modelKey = dispatchModelKey(resolvedPreset)
+      const agentOptions = dispatchAgentOptions(config, resolvedPreset)
+      diag({ phase: phasePrefix + '-model', source: agentOptions ? `config:${modelKey}` : 'none',
+        provider: agentOptions?.provider ?? '', model: agentOptions?.model ?? '' })
       const started = await subagents.startActivation({
         provider: provider.name,
         label: title || tag,
@@ -1573,6 +1919,7 @@ export function apply(ctx, config = {}) {
         prompt: [{ type: 'text', text: brief }],
         parent,
         signal: ac.signal,
+        ...(agentOptions ? { agentOptions } : {}),
         // mortis-chat 的 final 已由 replyFn 写入 lead note/#print；caller delivery 不向 lead 投递结算通知。
         delivery: source === 'mortis-chat' ? 'caller' : 'parent',
       })
@@ -1723,6 +2070,7 @@ export function apply(ctx, config = {}) {
         const brief = String(args?.brief ?? '').trim()
         if (!title || !brief) throw new Error('tba_dispatch: title and brief must be non-empty')
         const session = exec?.agent?.session
+        const callerPreset = agentPresetOfSession(session)
         const sessionId = resolveRootSessionId(session, ctx.agents ?? ctx.get?.('agents'))
           || String(session?.header?.id ?? session?.id ?? '').trim()
         if (!sessionId) throw new Error('tba_dispatch: cannot resolve caller lead session')
@@ -1743,7 +2091,7 @@ export function apply(ctx, config = {}) {
           writeFileSync(join(dir, `${taskId}.md`), brief)
         } catch {}
         finalRecorder.remember([tag], taskId, tag, sessionId, 'tba-dispatch')
-        const outcome = await activateBrief({ sessionId, tag, taskId, title, brief, source: 'tba-dispatch', phasePrefix: 'tool-dispatch' })
+        const outcome = await activateBrief({ sessionId, tag, taskId, title, brief, source: 'tba-dispatch', phasePrefix: 'tool-dispatch', presetId: callerPreset })
         diag({ phase: 'tool-dispatch', sessionId, taskId, tag, status: outcome.status })
         return { task_id: taskId, tag }
       },
@@ -1942,6 +2290,73 @@ export function apply(ctx, config = {}) {
     sendJson(res, 200, { ok: true, sessionId: sid, note, updatedAt })
   }
 
+  // Web GUI 设置分区自有读写：DSH settings 不服务本 entry 时仍可编辑并持久化。
+  const readSettingValues = () => settingValuesFromConfig(ctx.fiber?.effectiveConfig ?? config)
+  const settingsHandler = async (req, res) => {
+    if (!isLoopback(req)) { sendJson(res, 403, { ok: false, error: 'loopback only' }); return }
+    if (req.method === 'GET') {
+      sendJson(res, 200, { ok: true, values: readSettingValues() })
+      return
+    }
+    if (req.method !== 'POST') {
+      res.setHeader('allow', 'GET, POST')
+      sendJson(res, 405, { error: 'method not allowed' })
+      return
+    }
+    if (String(req.headers['content-type'] || '').split(';', 1)[0].trim().toLowerCase() !== 'application/json') {
+      sendJson(res, 415, { ok: false, error: 'content-type must be application/json' })
+      return
+    }
+    const raw = await readBoundedBody(req)
+    if (raw === null) { sendJson(res, 413, { ok: false, error: 'payload too large' }); return }
+    let payload
+    try { payload = JSON.parse(raw) } catch { sendJson(res, 400, { ok: false, error: 'invalid json' }); return }
+    const patch = {}
+    for (const key of SETTING_KEYS) {
+      if (payload?.[key] === undefined) continue
+      if (typeof payload[key] !== 'string') { sendJson(res, 400, { ok: false, error: key + ' must be a string' }); return }
+      patch[key] = payload[key]
+    }
+    for (const kind of ['wake', 'dispatch', 'local']) {
+      const key = kind + 'Model'
+      if (payload?.[key] === undefined) continue
+      const selectionPatch = modelSelectionPatch(kind, payload[key])
+      if (!selectionPatch) { sendJson(res, 400, { ok: false, error: key + ' needs provider and model' }); return }
+      Object.assign(patch, selectionPatch)
+    }
+    if (!Object.keys(patch).length) { sendJson(res, 400, { ok: false, error: 'no setting fields' }); return }
+    const editor = ctx.get?.('configEditor') ?? ctx.configEditor
+    const entry = ctx.fiber?.entry
+    if (!editor || !entry) { sendJson(res, 503, { ok: false, error: 'config editor unavailable' }); return }
+    try {
+      await editor.edit(entry, (current) => ({ ...current, ...patch }))
+      diag({ phase: 'settings-http-saved', keys: Object.keys(patch) })
+      sendJson(res, 200, { ok: true, values: { ...readSettingValues(), ...patch } })
+    } catch (error) {
+      const message = String(error?.message ?? error)
+      diag({ phase: 'settings-http-failed', error: message })
+      sendJson(res, 500, { ok: false, error: message })
+    }
+  }
+
+  // 设置页「获取可用模型」：只读 DSH 的 llm 注册表，不读写会话/配置。
+  const modelsHandler = async (req, res) => {
+    if (!isLoopback(req)) { sendJson(res, 403, { ok: false, error: 'loopback only' }); return }
+    if (req.method !== 'GET') {
+      res.setHeader('allow', 'GET')
+      sendJson(res, 405, { ok: false, error: 'method not allowed' })
+      return
+    }
+    try {
+      const catalog = await listAvailableModels(ctx, diag)
+      sendJson(res, 200, { ok: true, ...catalog })
+    } catch (error) {
+      const message = String(error?.message ?? error)
+      diag({ phase: 'models-http-failed', error: message })
+      sendJson(res, 500, { ok: false, error: message })
+    }
+  }
+
   ctx.effect(() => {
     const webServer = resolveWebServer(ctx)
     const dispose = webServer?.register?.({ kind: 'exact', path: WAKE_PATH, handler: wakeHandler })
@@ -1949,11 +2364,13 @@ export function apply(ctx, config = {}) {
     const disposeClear = webServer?.register?.({ kind: 'exact', path: CLEAR_PATH, handler: clearHandler })
     const disposeCreateSession = webServer?.register?.({ kind: 'exact', path: CREATE_SESSION_PATH, handler: createSessionHandler })
     const disposeNote = webServer?.register?.({ kind: 'exact', path: NOTE_PATH, handler: noteHandler })
-    if (!dispose || !disposeDispatch || !disposeClear || !disposeCreateSession || !disposeNote) {
-      logger.warn?.('dsh-tba-bridge: webServer 不可用，HTTP wake/dispatch/clear/session/create/note 路由未注册')
+    const disposeSettings = webServer?.register?.({ kind: 'exact', path: SETTINGS_PATH, handler: settingsHandler })
+    const disposeModels = webServer?.register?.({ kind: 'exact', path: MODELS_PATH, handler: modelsHandler })
+    if (!dispose || !disposeDispatch || !disposeClear || !disposeCreateSession || !disposeNote || !disposeSettings || !disposeModels) {
+      logger.warn?.('dsh-tba-bridge: webServer 不可用，HTTP wake/dispatch/clear/session/create/note/settings/models 路由未注册')
     }
-    return () => { dispose?.(); disposeDispatch?.(); disposeClear?.(); disposeCreateSession?.(); disposeNote?.() }
-  }, 'dsh-tba-bridge: HTTP wake/dispatch/clear/session/create/note routes')
+    return () => { dispose?.(); disposeDispatch?.(); disposeClear?.(); disposeCreateSession?.(); disposeNote?.(); disposeSettings?.(); disposeModels?.() }
+  }, 'dsh-tba-bridge: HTTP wake/dispatch/clear/session/create/note/settings/models routes')
 
   // /tba clear：与 HTTP clear 走同一个 clearOne；命令名只取首段，子命令由 rawInput 判定。
   ctx.effect(() => {
@@ -1963,10 +2380,26 @@ export function apply(ctx, config = {}) {
     }
     return ctx.commands.register({
       name: 'tba',
-      description: 'tba clear: 清空当前 lead 会话上下文并保留子代理',
-      input: { hint: 'clear' },
-      handler: (invocation) => {
-        if (invocation.rawInput.trim() !== 'clear') return { kind: 'error', text: CLEAR_COMMAND_USAGE }
+      description: 'tba clear: 清空上下文；tba model: 设置 wake/dispatch 模型并持久化',
+      input: { hint: 'clear | model wake|dispatch <provider> <model> [reasoningEffort]' },
+      handler: async (invocation) => {
+        const raw = String(invocation.rawInput ?? '').trim()
+        const setting = parseModelSettingCommand(raw)
+        if (setting) {
+          const editor = ctx.configEditor ?? ctx.get?.('configEditor')
+          const entry = ctx.fiber?.entry
+          if (!editor || !entry) return { kind: 'error', text: '配置编辑器不可用，无法通过 /tba model 写入' }
+          try {
+            await editor.edit(entry, current => ({ ...current, ...setting.values }))
+            diag({ phase: 'model-setting-saved', kind: setting.kind, ...setting.summary })
+            return { kind: 'success', text: `已保存 ${setting.kind}: ${setting.summary.provider}/${setting.summary.model}` }
+          } catch (error) {
+            const message = String(error?.message ?? error)
+            diag({ phase: 'model-setting-failed', kind: setting.kind, error: message })
+            return { kind: 'error', text: `保存失败：${message}` }
+          }
+        }
+        if (raw !== 'clear') return { kind: 'error', text: CLEAR_COMMAND_USAGE }
         const agent = invocation.agent
         const sessionId = agent?.session?.id ?? agent?.id
         if (!sessionId) return { kind: 'error', text: '无法定位当前会话' }
@@ -1982,7 +2415,9 @@ export function apply(ctx, config = {}) {
     const args = exec.arguments && typeof exec.arguments === 'object' && !Array.isArray(exec.arguments) ? exec.arguments : {}
     const prompt = typeof args.prompt === 'string' ? args.prompt.trim() : ''
     const taskId = parseDispatchTaskId(prompt)
-    if (!taskId) { diag({ phase: 'brief-denied', tool: exec.name, error: 'no-task-id' }); return next() }
+    // 原生 subagent 没有 DISPATCH 简报是正常用法，不记 brief-denied；只有
+    // 看起来是 TBA dispatch 但 task id 缺失/简报不可读时才记 denial。
+    if (!taskId) return next()
     const { brief, error } = readLocalBrief(taskId)
     if (error) { diag({ phase: 'brief-denied', tool: exec.name, taskId, error }); return next() }
     exec.injectedTbaBrief = brief

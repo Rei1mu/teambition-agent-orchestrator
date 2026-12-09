@@ -4,14 +4,22 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync, existsSync } from 'node:
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import {
+  agentsMarkMatches,
+  agentsMarkVersions,
+  agentPresetOfSession,
   allowWakeFallback,
+  apply,
   autoBindLeadForSession,
   autoCompactDue,
   capFinalAnswer,
   compactBrief,
   composeLeadUsageNote,
+  Config,
+  configuredModelOptions,
+  plainConfigValue,
   convertDshImages,
   createSubagentFinalRecorder,
+  installSubagentSettlementFilter,
   isSubagentSession,
   isTbaModeSession,
   leadSessionTitle,
@@ -19,17 +27,25 @@ import {
   leadRootsFromConfig,
   lastUsageLine,
   leadUsageLabel,
+  normalizeAvailableModels,
   normalizeLeadUsageNote,
   parseSmsg,
   placeLeadSession,
   platformFromBotId,
+  registerSettlementNoticeGate,
+  roundUsageForSession,
   modelSelectionFromEvents,
+  listAvailableModels,
+  modelSelectionPatch,
+  parseModelSettingCommand,
   projectedPressureSnapshot,
   resolveLeadAgentOptions,
   resolveLeadPreset,
   resolveLeadCwd,
   resolveWakeBrief,
   subagentWakePayload,
+  settingValuesFromConfig,
+  SETTING_KEYS,
   tbaProjectBinding,
   bindLeadForNewSession,
   createDeliverOne,
@@ -188,6 +204,45 @@ test('completed subagent wakes remembered root session, not its child id', async
   assert.equal(payloads.length, 1)
 })
 
+test('send_message relay suppresses this turn last-answer wake', async () => {
+  const { payloads, diag, recorder } = harness()
+  recorder.remember(['child-relay', 'a3'], 'task-3', 'a3', 'root-1')
+  const session = subSession('child-relay', 'a3')
+  const relayed = recorder.noteRelay({
+    agent: { id: 'child-peer' },
+    message: { source: { kind: 'agent-message', form: 'relay', senderSessionId: 'child-relay' } },
+  })
+  assert.equal(relayed, true)
+
+  await recorder.onSessionEvent(session, assistant('Relayed answer'))
+  assert.equal(await recorder.onSessionEvent(session, completed()), false)
+  assert.equal(payloads.length, 0, 'send_message turn must not auto-forward last answer')
+  assert.ok(diag.some((r) => r.phase === 'final-answer-skipped-sendmsg'))
+
+  await recorder.onSessionEvent(session, assistant('Next turn answer'))
+  assert.equal(await recorder.onSessionEvent(session, completed()), true)
+  assert.equal(payloads.length, 1, 'next turn without relay wakes normally')
+})
+
+test('roundUsageForSession persists baseline across reads', () => {
+  const prevDataDir = process.env.TBA_DATA_DIR
+  const tmp = mkdtempSync(join(tmpdir(), 'dsh-bridge-usage-'))
+  try {
+    process.env.TBA_DATA_DIR = tmp
+    const totals = { uncachedInputTokens: 1000, cacheReadTokens: 200, cacheWriteTokens: 0, outputTokens: 50 }
+    assert.deepEqual(roundUsageForSession('child-persist', totals), totals)
+    assert.ok(existsSync(join(tmp, 'lead-usage-baselines.json')))
+    assert.equal(roundUsageForSession('child-persist', totals), null, 'same cumulative totals must yield no new round usage')
+    assert.deepEqual(roundUsageForSession('child-persist', { ...totals, uncachedInputTokens: 1200 }), {
+      uncachedInputTokens: 200, cacheReadTokens: 0, cacheWriteTokens: 0, outputTokens: 0,
+    })
+  } finally {
+    if (prevDataDir === undefined) delete process.env.TBA_DATA_DIR
+    else process.env.TBA_DATA_DIR = prevDataDir
+    rmSync(tmp, { recursive: true, force: true })
+  }
+})
+
 test('completed subagent appends its own usage line to wake text', async () => {
   const usageLine = '用量 3K tok ￥0.0045/0.06积分'
   const lines = []
@@ -321,7 +376,7 @@ test('mortis-chat without smsg is skipped, not replied from last assistant line'
   assert.ok(diag.some((row) => row.phase === 'smsg-missing'))
 })
 
-test('final answer never falls back to current root without task owner', async () => {
+test('native subagent final without task owner is not reported as a failed tba wake', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'tba-final-no-owner-'))
   const payloads = []
   const diag = []
@@ -336,8 +391,28 @@ test('final answer never falls back to current root without task owner', async (
   await recorder.onSessionEvent(session, assistant('OK Done'))
   assert.equal(await recorder.onSessionEvent(session, completed()), false)
   assert.equal(payloads.length, 0)
-  assert.ok(diag.some((row) => row.phase === 'final-answer-skip'))
+  assert.ok(!diag.some((row) => row.phase === 'final-answer-skip' && row.hasTask === false))
+  assert.ok(diag.some((row) => row.phase === 'final-answer-native'))
   rmSync(dir, { recursive: true, force: true })
+})
+
+test('settlement notice gate keeps native children and drops tba-mapped children', () => {
+  registerSettlementNoticeGate((message) => message?.source?.senderSessionId === 'tba-child')
+  try {
+    const sent = []
+    const diag = []
+    const agent = { id: 'lead-1', send: (...args) => sent.push(args) }
+    installSubagentSettlementFilter(agent, (row) => diag.push(row))
+    const notice = (id) => ({ id, source: { kind: 'subagent-settled', form: 'notice', senderSessionId: id }, content: [] })
+    agent.send(notice('native-child'))
+    assert.equal(sent.length, 1, 'native settlement notice must reach lead via normal DSH delivery')
+    assert.ok(diag.some((row) => row.phase === 'subagent-settled-native-kept'))
+    agent.send(notice('tba-child'))
+    assert.equal(sent.length, 1, 'tba settlement notice remains suppressed')
+    assert.ok(diag.some((row) => row.phase === 'subagent-settled-dropped-fast'))
+  } finally {
+    registerSettlementNoticeGate(() => true)
+  }
 })
 
 test('missing lead session skips final wake instead of targeting child id', async () => {
@@ -413,7 +488,7 @@ test('modelSelectionFromEvents uses the latest recorded route', () => {
   assert.deepEqual(selection, { provider: 'dsh-mortis', model: 'dsh-mortis-agent--pool-expllg1j', reasoningEffort: 'low' })
 })
 
-test('resolveLeadAgentOptions prefers current DSH model over workspace history', async () => {
+test('resolveLeadAgentOptions uses only wakeModel setting, never current/history/default', async () => {
   const diag = []
   const ctx = {
     get: (name) => ({
@@ -423,33 +498,136 @@ test('resolveLeadAgentOptions prefers current DSH model over workspace history',
       agentDefaultModel: { currentSelection: () => ({ provider: 'magpie', model: 'group/free', reasoningEffort: 'low' }) },
     })[name],
   }
-  const options = await resolveLeadAgentOptions(ctx, {}, 'D:\\dev\\mcp', (row) => diag.push(row))
-  assert.deepEqual(options, { provider: 'magpie', model: 'group/free', reasoningEffort: 'low' })
-  assert.equal(diag.at(-1).source, 'current')
+  const config = {
+    wakeModel: { provider: 'deepseek', model: 'configured-wake', reasoningEffort: 'high' },
+    dispatchModel: { provider: 'deepseek', model: 'configured-dispatch' },
+    defaultAgentOptions: { provider: 'magpie', model: 'group/free' },
+    agentOptions: { provider: 'magpie', model: 'group/old' },
+  }
+  const options = await resolveLeadAgentOptions(ctx, config, 'D:\\dev\\mcp', (row) => diag.push(row))
+  assert.deepEqual(options, { provider: 'deepseek', model: 'configured-wake', reasoningEffort: 'high' })
+  assert.equal(diag.at(-1).source, 'config:wakeModel')
 })
 
-test('resolveLeadAgentOptions inherits workspace session when current service is unavailable', async () => {
+test('resolveLeadAgentOptions injects no model when wakeModel is unset', async () => {
+  const diag = []
+  const ctx = { agentDefaultModel: { currentSelection: () => ({ provider: 'magpie', model: 'group/free' }) } }
+  const options = await resolveLeadAgentOptions(ctx, {
+    defaultAgentOptions: { provider: 'magpie', model: 'group/free' },
+    agentOptions: { provider: 'magpie', model: 'group/old' },
+  }, 'D:\\dev\\mcp', (row) => diag.push(row))
+  assert.deepEqual(options, {})
+  assert.equal(diag.at(-1).source, 'none')
+})
+
+test('configuredModelOptions reads dispatchModel independently', () => {
+  const config = {
+    wakeModel: { provider: 'p1', model: 'm1' },
+    dispatchModel: { provider: 'p2', model: 'm2', effort: 'low' },
+  }
+  assert.deepEqual(configuredModelOptions(config, 'wakeModel'), { provider: 'p1', model: 'm1' })
+  assert.deepEqual(configuredModelOptions(config, 'dispatchModel'), { provider: 'p2', model: 'm2', reasoningEffort: 'low' })
+  assert.equal(configuredModelOptions({}, 'dispatchModel'), undefined)
+})
+
+test('primitive model fields are volatile so DSH serves the settings page', () => {
+  for (const key of ['wakeProvider', 'wakeModelId', 'wakeEffort', 'dispatchProvider', 'dispatchModelId', 'dispatchEffort']) {
+    assert.equal(Config.dict[key].meta.volatile, true)
+  }
+  assert.notEqual(Config.dict.wakeModel.meta.volatile, true)
+  assert.notEqual(Config.dict.dispatchModel.meta.volatile, true)
+})
+
+test('parseModelSettingCommand maps /tba model to profile fields', () => {
+  assert.deepEqual(parseModelSettingCommand('model wake deepseek deepseek-chat high'), {
+    kind: 'wake',
+    values: { wakeProvider: 'deepseek', wakeModelId: 'deepseek-chat', wakeEffort: 'high' },
+    summary: { provider: 'deepseek', model: 'deepseek-chat' },
+  })
+  assert.deepEqual(parseModelSettingCommand('model dispatch magpie group/free'), {
+    kind: 'dispatch',
+    values: { dispatchProvider: 'magpie', dispatchModelId: 'group/free', dispatchEffort: '' },
+    summary: { provider: 'magpie', model: 'group/free' },
+  })
+  assert.equal(parseModelSettingCommand('clear'), null)
+  assert.equal(parseModelSettingCommand('model wake only-provider'), null)
+  assert.equal(parseModelSettingCommand('model other p m'), null)
+})
+
+test('configuredModelOptions follows volatile setting references without fallback', () => {
+  let wake = { provider: 'vp', model: 'vm', reasoningEffort: 'xhigh' }
+  let dispatch = { provider: 'dp', model: 'dm' }
+  const config = {
+    wakeProvider: { get: () => wake.provider },
+    wakeModelId: { get: () => wake.model },
+    wakeEffort: { get: () => wake.reasoningEffort },
+    dispatchProvider: { get: () => dispatch.provider },
+    dispatchModelId: { get: () => dispatch.model },
+    dispatchEffort: { get: () => '' },
+  }
+  assert.deepEqual(configuredModelOptions(config, 'wakeModel'), { provider: 'vp', model: 'vm', reasoningEffort: 'xhigh' })
+  assert.deepEqual(configuredModelOptions(config, 'dispatchModel'), { provider: 'dp', model: 'dm' })
+  wake = { provider: 'vp2', model: 'vm2', reasoningEffort: '' }
+  assert.deepEqual(configuredModelOptions(config, 'wakeModel'), { provider: 'vp2', model: 'vm2' })
+  assert.deepEqual(plainConfigValue({ nested: { get: () => 'live' } }), { nested: 'live' })
+  assert.equal(configuredModelOptions({ wakeProvider: { get: () => '' } }, 'wakeModel'), undefined)
+})
+
+
+test('normalizeAvailableModels flattens provider catalog and isolates failures', () => {
+  const result = normalizeAvailableModels([
+    { provider: 'deepseek', model: 'a', name: 'A' },
+    { provider: 'deepseek', model: 'a' },
+    { provider: '', model: 'bad' },
+    { provider: 'broken', error: 'boom' },
+    { provider: 'magpie', id: 'group/free' },
+  ])
+  assert.deepEqual(result.models, [
+    { provider: 'deepseek', model: 'a', label: 'deepseek/a', name: 'A' },
+    { provider: 'magpie', model: 'group/free', label: 'magpie/group/free' },
+  ])
+  assert.deepEqual(result.failures, [{ provider: 'broken', message: 'boom' }])
+})
+
+test('listAvailableModels reads the live DSH llm registry without a session', async () => {
   const diag = []
   const ctx = {
-    get: (name) => ({
-      workspaceRegistry: { resolveByPath: async () => ({ sessionIds: ['old-1'] }) },
-      sessions: { get: (id) => id === 'old-1' ? { id } : undefined },
-      sessionProjections: { snapshot: () => ({ values: { modelSelection: { provider: 'magpie', model: 'group/free1' } } }) },
-    })[name],
+    llm: {
+      listProviders: () => [{ id: 'p1', name: 'P1' }, { id: 'p2', name: 'P2' }],
+      listModels: async (id) => {
+        if (id === 'p1') return [{ id: 'm1', name: 'M1' }]
+        throw new Error('offline')
+      },
+    },
   }
-  const options = await resolveLeadAgentOptions(ctx, {}, 'D:\\dev\\mcp', (row) => diag.push(row))
-  assert.deepEqual(options, { provider: 'magpie', model: 'group/free1' })
-  assert.equal(diag.at(-1).source, 'inherited')
+  const result = await listAvailableModels(ctx, (row) => diag.push(row))
+  assert.deepEqual(result.models, [{ provider: 'p1', model: 'm1', label: 'p1/m1', name: 'M1' }])
+  assert.deepEqual(result.failures, [{ provider: 'p2', message: 'offline' }])
+  assert.equal(diag.at(-1).phase, 'models-listed')
 })
 
-test('resolveLeadAgentOptions falls back to configured default when services and history miss', async () => {
-  const diag = []
-  const ctx = { get: () => undefined }
-  const options = await resolveLeadAgentOptions(ctx, { defaultAgentOptions: { provider: 'magpie', model: 'group/free', reasoningEffort: 'low' } }, 'D:\\dev\\mcp', (row) => diag.push(row))
-  assert.deepEqual(options, { provider: 'magpie', model: 'group/free', reasoningEffort: 'low' })
-  assert.equal(diag.at(-1).source, 'default')
+test('modelSelectionPatch writes wake/dispatch models with default effort', () => {
+  assert.deepEqual(modelSelectionPatch('wake', { provider: 'p', model: 'm' }), {
+    wakeProvider: 'p', wakeModelId: 'm', wakeEffort: '',
+    wakeModel: { provider: 'p', model: 'm', reasoningEffort: '' },
+  })
+  assert.deepEqual(modelSelectionPatch('dispatch', { provider: 'q', model: 'n' }), {
+    dispatchProvider: 'q', dispatchModelId: 'n', dispatchEffort: '',
+    dispatchModel: { provider: 'q', model: 'n', reasoningEffort: '' },
+  })
+  assert.equal(modelSelectionPatch('wake', { provider: 'p' }), null)
 })
 
+test('settingValuesFromConfig exposes current model selection without effort', () => {
+  const values = settingValuesFromConfig({
+    wakeProvider: { get: () => 'p' },
+    wakeModelId: { get: () => 'm' },
+    wakeEffort: { get: () => 'high' },
+    dispatchModel: { provider: 'q', model: 'n', reasoningEffort: 'low' },
+  })
+  assert.deepEqual(values.wakeModel, { provider: 'p', model: 'm' })
+  assert.deepEqual(values.dispatchModel, { provider: 'q', model: 'n' })
+})
 
 test('leadSessionTitle uses project or cwd basename', () => {
   assert.equal(leadSessionTitle(1, 'tba-cli', 'D:\\dev\\mcp'), 'lead1 - tba-cli')
@@ -507,9 +685,22 @@ test('tbaProjectBinding needs non-empty .tba/project and walks up', () => {
 test('isTbaModeSession only matches tba preset meta on root sessions', () => {
   assert.equal(isTbaModeSession({ header: { meta: { agentPreset: 'tbaptc' } } }), true)
   assert.equal(isTbaModeSession({ meta: { agentPreset: 'tbaptc' } }), true)
+  assert.equal(isTbaModeSession({ header: { agentPreset: 'tbaptc' } }), true)
+  assert.equal(isTbaModeSession({ header: { cwd: 'D:\\c1\\comfyui-mortis', agentPreset: 'tbaptc' } }), true)
   assert.equal(isTbaModeSession({ meta: { agentPreset: 'other' } }), false)
   assert.equal(isTbaModeSession({ header: { origin: 'subagent', meta: { agentPreset: 'tbaptc' } } }), false)
   assert.equal(isTbaModeSession({}), false)
+})
+
+test('agentsMarkVersions reads lowercase agents.md begin/end versions', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'tba-agents-mark-'))
+  writeFileSync(join(dir, 'agents.md'), '<!-- tba:begin v0.3.6 -->\nbody\n<!-- tba:end v0.3.6 -->\n')
+  assert.deepEqual(agentsMarkVersions(dir), { begin: '0.3.6', end: '0.3.6' })
+  assert.equal(agentsMarkMatches(agentsMarkVersions(dir), '0.3.6'), true)
+  assert.equal(agentsMarkMatches(agentsMarkVersions(dir), '0.3.7'), false)
+  assert.equal(agentsMarkMatches({ begin: '0.3.7', end: '0.3.6' }, '0.3.7'), false)
+  assert.equal(agentsMarkMatches(agentsMarkVersions(dir), ''), false)
+  rmSync(dir, { recursive: true, force: true })
 })
 
 test('resolveWakeBrief falls back to payload text without mortis', () => {
@@ -645,3 +836,93 @@ test('createDeliverOne keeps single-session and root fallback behavior', async (
   assert.equal(sent.length, 1)
   assert.ok(sent[0].content[0].text.includes('fallback-body'))
 })
+
+test('tbaptc_local custom model is independent from wake/dispatch settings', () => {
+  const config = {
+    wakeModel: { provider: 'wp', model: 'wm' },
+    dispatchModel: { provider: 'dp', model: 'dm' },
+    localProvider: { get: () => 'lp' },
+    localModelId: { get: () => 'lm' },
+    localEffort: { get: () => '' },
+  }
+  assert.deepEqual(configuredModelOptions(config, 'wakeModel'), { provider: 'wp', model: 'wm' })
+  assert.deepEqual(configuredModelOptions(config, 'dispatchModel'), { provider: 'dp', model: 'dm' })
+  assert.deepEqual(configuredModelOptions(config, 'localModel'), { provider: 'lp', model: 'lm' })
+})
+
+test('resolveLeadAgentOptions uses localModel only for tbaptc_local preset', async () => {
+  const diag = []
+  const config = {
+    wakeModel: { provider: 'wp', model: 'wm' },
+    localModel: { provider: 'lp', model: 'lm', reasoningEffort: 'high' },
+    agentOptions: { temperature: 0.2, provider: 'ignored' },
+  }
+  const local = await resolveLeadAgentOptions({}, config, '', (row) => diag.push(row), 'tbaptc_local')
+  assert.deepEqual(local, { temperature: 0.2, provider: 'lp', model: 'lm', reasoningEffort: 'high' })
+  assert.equal(diag.at(-1).source, 'config:localModel')
+  const normal = await resolveLeadAgentOptions({}, config, '', (row) => diag.push(row), 'tbaptc')
+  assert.deepEqual(normal, { temperature: 0.2, provider: 'wp', model: 'wm' })
+  assert.equal(diag.at(-1).source, 'config:wakeModel')
+})
+
+test('local model config fields are volatile and writable from settings', () => {
+  for (const key of ['localProvider', 'localModelId', 'localEffort']) {
+    assert.equal(Config.dict[key].meta.volatile, true)
+  }
+  assert.notEqual(Config.dict.localModel.meta.volatile, true)
+  assert.deepEqual(modelSelectionPatch('local', { provider: 'p', model: 'm' }), {
+    localProvider: 'p', localModelId: 'm', localEffort: '',
+    localModel: { provider: 'p', model: 'm', reasoningEffort: '' },
+  })
+  assert.deepEqual(parseModelSettingCommand('model local p m'), {
+    kind: 'local',
+    values: { localProvider: 'p', localModelId: 'm', localEffort: '' },
+    summary: { provider: 'p', model: 'm' },
+  })
+  const values = settingValuesFromConfig({ localModel: { provider: 'q', model: 'n' } })
+  assert.deepEqual(values.localModel, { provider: 'q', model: 'n' })
+  assert.ok(SETTING_KEYS.includes('localModelId'))
+})
+
+test('agentPresetOfSession reads root preset and tbaptc_local remains tba mode', () => {
+  const session = { header: { meta: { agentPreset: 'tbaptc_local' } } }
+  assert.equal(agentPresetOfSession(session), 'tbaptc_local')
+  assert.equal(isTbaModeSession(session), true)
+  assert.equal(agentPresetOfSession({}), '')
+})
+
+test('tba_dispatch scopes local custom model to tbaptc_local sessions only', async () => {
+  const dispatchOptionsFor = async (preset) => {
+    const tools = []
+    const started = []
+    const session = { header: { id: 'lead-1', agentPreset: preset, cwd: 'D:\\tmp' } }
+    const parent = { id: 'lead-1', session, inbox: { remove() {} }, send() {} }
+    const agents = { get: (id) => id === 'lead-1' ? parent : undefined, list: () => [] }
+    const subagents = {
+      getProvider: () => ({ name: 'fork' }),
+      listDescendants: async () => [],
+      sendMessage: async () => {},
+      startActivation: async (options) => { started.push(options); return { childId: 'a2', name: 'a2' } },
+    }
+    const ctx = {
+      logger: { warn() {}, info() {} },
+      agents,
+      subagents,
+      tools: { register: (tool) => tools.push(tool) },
+      commands: { register() {} },
+      on() {}, inject() {}, effect() {},
+      get: (key) => key === 'agents' ? agents : key === 'subagents' ? subagents : undefined,
+    }
+    apply(ctx, {
+      leadAgentPreset: 'tbaptc',
+      localProvider: 'lp', localModelId: 'lm',
+      dispatchProvider: 'dp', dispatchModelId: 'dm',
+    })
+    const tool = tools.find((row) => row.name === 'tba_dispatch')
+    await tool.execute({ tag: 'a2', title: 't', brief: 'b' }, { agent: { session } })
+    return started.at(-1).agentOptions
+  }
+  assert.deepEqual(await dispatchOptionsFor('tbaptc_local'), { provider: 'lp', model: 'lm' })
+  assert.deepEqual(await dispatchOptionsFor('tbaptc'), { provider: 'dp', model: 'dm' })
+})
+

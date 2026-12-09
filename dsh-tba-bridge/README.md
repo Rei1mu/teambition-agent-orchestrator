@@ -36,6 +36,13 @@ git clone https://github.com/Rei1mu/dsh-tba-bridge.git
 
 `cordis.patch.yml` 会挂载 `dsh-tba-bridge` 插件；运行期不产生配置参数。`catalog/dsh-plugin.json` 是插件目录元数据。
 
+## 设置页模型选择
+
+设置 → TBA bridge 里点「获取可用模型」会从当前 DSH 的 `llm` 注册表读取所有
+provider/model（与 DSH GUI 模型目录同源），然后分别为唤醒（lead）和派活（子代理）
+选择模型。选中后写入 `wakeModel` / `dispatchModel` 并持久化；推理强度固定默认，
+界面不再单独显示 provider 与推理强度字段。
+
 ## 子代理最终答复与 smsg 主动消息
 
 - 普通子代理：最终答复仍折叠空白、截到 119 字符并 wake lead（`subagentWakePayload`）。

@@ -7368,8 +7368,12 @@ const ULTRACAVE_BODY: &str = "中文回复\n";
 // 只放文案；begin/end 标记与版本指纹由生成器包在外面。
 // 新子代理省略 --tag：tba 自动分配递增 aN 并跳过其它 session 的旧 tag。
 // 老入口块靠这个哨兵触发一次刷新（版本不变也要生效）。
-const ENTRY_TAG_SENTINEL: &str = "do NOT call send_message";
-const ENTRY_BODY: &str = r#"Delegate all to subagents; lead coordinates, closes, reports only. No code read/edit or non-tba commands. tba on PATH, skip exe search, websearch if unsure. If doubt, choices, irreversible acts, ask user via tba ask -q "...". Start options at 3; 1,2 reserved for system. New subagent: call tba_dispatch({tag,title,brief}) with aN tag; reuse the same tag to resume. No manual calls, no detail files. Before dispatch, run `tba agent-map` and assign by relevance. Short-answer tasks: narrow grep to batched read to stop at 3 anchors. TBA caps are not DSH skills: use tba cap NAME or source. Fix trivial issues in lead. Lead: last answer ≤200 chars. Subagent: do NOT call send_message or any report tool; your ONLY message to lead is the final answer, keep it as brief as possible."#;
+const ENTRY_TAG_SENTINEL: &str = "system auto-forwards your last answer unless you";
+const ENTRY_BODY: &str = r#"Delegate all to subagents; lead coordinates, closes, reports only. No code read/edit or non-tba commands except trivial fixes. tba on PATH, skip exe search; websearch if unsure or docs missing. If doubt, choices, irreversible acts, ask user via `tba ask -q "..."`. Start options at 3; 1,2 reserved for system.
+
+Lead: final answer ≤200 chars. Run `tba agent-map`, then call `tba_dispatch({tag,title,brief})` with aN tag by relevance; reuse tag to resume. No manual direct subagent calls, no detail files. Fix trivial issues in lead.
+
+Subagent: system auto-forwards your last answer unless you `send_message` to peers; keep the last answer brief."#;
 
 fn ensure_entry_at(dir: &std::path::Path, _cmd: &str) -> Option<std::path::PathBuf> {
     let path = dir.join("AGENTS.md");
@@ -9342,14 +9346,14 @@ pub mod tests {
         let p = ensure_entry_at(&dir, "tba").expect("生成初始 AGENTS.md");
         let mut s = std::fs::read_to_string(&p).unwrap();
         // 篡改一个自动块里的文案，模拟「和最新 agents.md 有出入」。
-        s = s.replace("websearch if unsure.", "旧版说法。");
+        s = s.replace("Fix trivial issues in lead.", "旧版说法。");
         // 塞一段用户手写内容。
         s.push_str("\n\n## 我的笔记\n\n用户手写，不许动。\n");
         std::fs::write(&p, &s).unwrap();
 
         assert!(refresh_agents_at(&dir, "tba", false).is_some(), "有出入应重写");
         let out = std::fs::read_to_string(&p).unwrap();
-        assert!(out.contains("websearch if unsure."), "自动块应刷成最新");
+        assert!(out.contains("Fix trivial issues in lead."), "自动块应刷成最新");
         assert!(!out.contains("旧版说法"), "旧文案不该残留");
         assert!(out.contains("用户手写，不许动"), "用户内容不该被覆盖");
         assert_eq!(out.matches(BEGIN_MARK).count(), 1, "合并块不能重复");
@@ -9374,9 +9378,9 @@ pub mod tests {
         assert!(s.contains("Delegate all to subagents"), "缺全派规则: {s}");
         // 三句英文规则必须在 lead/subagent 短协议段里（系统提示词生成器）。
         assert!(s.contains("Fix trivial issues in lead."), "缺英文规则「直接修小 bug」: {s}");
-        assert!(s.contains("ask user via tba ask -q \"...\". Start options at 3; 1,2 reserved for system."), "缺英文规则「ask -q 短指令」: {s}");
+        assert!(s.contains("ask user via `tba ask -q \"...\"`. Start options at 3; 1,2 reserved for system."), "缺英文规则「ask -q 短指令」: {s}");
         assert!(!s.contains("use tba ask <aN>"), "旧的带 aN ask 指令还在: {s}");
-        assert!(s.contains("Lead: last answer ≤200 chars."), "缺英文规则「lead 结论长度」: {s}");
+        assert!(s.contains("Lead: final answer ≤200 chars."), "缺英文规则「lead 结论长度」: {s}");
         assert!(!s.contains("用户回 1=已完成"), "入口不该再有回 1 状态规则: {s}");
         assert!(!s.contains("普通 `ask -q`=待回复"), "入口不该再有 ask 状态规则: {s}");
     }
@@ -9458,7 +9462,7 @@ pub mod tests {
 
         // 手写内容整体放 end 之后，篡改一处生成文案触发刷新，验证手写逐字保留。
         let user = "# 我的项目\n\n## 这个项目是什么\n我自己的说明。\n\n## 编译与部署\n手写编译步骤。\n";
-        let stale = format!("{generated}\n{user}").replace("websearch if unsure.", "旧版说法。");
+        let stale = format!("{generated}\n{user}").replace("Fix trivial issues in lead.", "旧版说法。");
         std::fs::write(&p, &stale).unwrap();
         assert!(refresh_agents_at(&dir, "tba", false).is_some(), "内容有变化该重写");
         let out = std::fs::read_to_string(&p).unwrap();
@@ -9482,7 +9486,7 @@ pub mod tests {
 
         // 篡改生成文案 -> refresh 变化 -> 写备份，内容是刷新前的全文。
         let mut s = std::fs::read_to_string(&p).unwrap();
-        s = s.replace("websearch if unsure.", "旧版说法。");
+        s = s.replace("Fix trivial issues in lead.", "旧版说法。");
         std::fs::write(&p, &s).unwrap();
         assert!(refresh_agents_at(&dir, "tba", false).is_some());
         assert!(bak.exists(), "内容变化该写备份");
@@ -9495,7 +9499,7 @@ pub mod tests {
 
         // 再制造一次变化并刷新：备份被覆盖，仍只有一份。
         let mut s2 = std::fs::read_to_string(&p).unwrap();
-        s2 = s2.replace("websearch if unsure.", "旧版说法。");
+        s2 = s2.replace("Fix trivial issues in lead.", "旧版说法。");
         std::fs::write(&p, &s2).unwrap();
         assert!(refresh_agents_at(&dir, "tba", false).is_some());
         assert_eq!(std::fs::read_to_string(&bak).unwrap(), s2, "备份该被覆盖为最新一次刷新前内容");
@@ -9556,7 +9560,7 @@ pub mod tests {
         let ver = format!("v{ENTRY_VERSION}");
         // 模拟磁盘上是旧版本生成的 bootstrap 标记。
         s = s.replace(&format!("{BOOTSTRAP_MARK} {ver}"), &format!("{BOOTSTRAP_MARK} v0.0.1"));
-        s = s.replace("websearch if unsure.", "旧版说法。");
+        s = s.replace("Fix trivial issues in lead.", "旧版说法。");
         s.push_str("\n\n## 我的笔记\n\n用户手写，不许动。\n");
         std::fs::write(&p, &s).unwrap();
 
@@ -9564,7 +9568,7 @@ pub mod tests {
         let out = std::fs::read_to_string(&p).unwrap();
         assert_eq!(out.matches(&ver).count(), 2, "版本号该在 begin/end 各一次");
         assert!(out.lines().any(|l| l.trim() == begin_line()), "begin 该是最新版本");
-        assert!(out.contains("websearch if unsure.") && !out.contains("旧版说法"), "入口文案该刷成最新");
+        assert!(out.contains("Fix trivial issues in lead.") && !out.contains("旧版说法"), "入口文案该刷成最新");
         assert!(out.contains("用户手写，不许动"), "用户正文不该丢");
         assert_eq!(out.matches(BEGIN_MARK).count(), 1, "合并块不该重复");
         for mark in LEGACY_MARKS {
@@ -9731,7 +9735,7 @@ pub mod tests {
     #[test]
     fn dispatch_advice_english_sentence_present() {
         const EN: &str = "Run tba agent-map before dispatch; assign by advice & sub-agent relevance";
-        const ENTRY_EN: &str = "Before dispatch, run `tba agent-map` and assign by relevance";
+        const ENTRY_EN: &str = "Run `tba agent-map`, then call `tba_dispatch({tag,title,brief})` with aN tag by relevance";
 
         // 子代理简报（派活一步到位 template）
         let store = tmp_store("dispatch-advice-brief");
@@ -9840,11 +9844,11 @@ pub mod tests {
         assert!(!entry.contains("只写备注+改状态"), "入口块不该再有旧汇报口径: {entry}");
         assert!(!entry.contains("转待回复"), "入口块不该再有 -q 转待回复长句: {entry}");
         assert!(entry.contains("Delegate all to subagents"), "入口块缺 lead 派活英文句: {entry}");
-        assert!(entry.contains("Lead: last answer ≤200 chars."), "入口块缺 lead 结论长度句: {entry}");
-        assert!(entry.contains("Subagent: do NOT call send_message or any report tool; your ONLY message to lead is the final answer, keep it as brief as possible."), "入口块缺 subagent 结论规则: {entry}");
+        assert!(entry.contains("Lead: final answer ≤200 chars."), "入口块缺 lead 结论长度句: {entry}");
+        assert!(entry.contains("Subagent: system auto-forwards your last answer unless you `send_message` to peers; keep the last answer brief."), "入口块缺 subagent 结论规则: {entry}");
         assert!(!entry.contains("conclusion only, send to lead."), "入口块仍要求 send_message: {entry}");
         assert!(!entry.contains("status <aN>") && !entry.contains("report <aN>"), "入口块仍让 lead 用 status/report 取结论: {entry}");
-        assert!(entry.contains("ask user via tba ask -q \"...\". Start options at 3; 1,2 reserved for system."), "入口块缺 ask -q 英文句: {entry}");
+        assert!(entry.contains("ask user via `tba ask -q \"...\"`. Start options at 3; 1,2 reserved for system."), "入口块缺 ask -q 英文句: {entry}");
         for stale in ["发邮件", "不发邮件", "不寄邮件", "才寄邮件", "发信", "不发信"] { assert!(!entry.contains(stale), "入口块不该出现旧渠道措辞「{stale}」: {entry}"); }
     }
 
@@ -9856,7 +9860,7 @@ pub mod tests {
         let dir = store.root.clone();
         let p = ensure_entry_at(&dir, "tba").expect("空目录该生成 AGENTS.md");
         let t = std::fs::read_to_string(&p).unwrap();
-        assert!(t.contains("ask user via tba ask -q \"...\". Start options at 3; 1,2 reserved for system."), "入口缺短 ask -q 指令: {t}");
+        assert!(t.contains("ask user via `tba ask -q \"...\"`. Start options at 3; 1,2 reserved for system."), "入口缺短 ask -q 指令: {t}");
         assert!(!t.contains("tba ask <task_id> -q"), "入口不该再有带 claim 的 ask: {t}");
         assert!(!t.contains("use tba ask <aN>"), "入口不该再有带 aN 的 ask: {t}");
         assert!(!t.contains("自动新建一条 task"), "入口不该再有建 task 说明: {t}");
