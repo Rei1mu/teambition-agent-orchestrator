@@ -14,6 +14,7 @@ import {
   capFinalAnswer,
   compactBrief,
   composeLeadUsageNote,
+  createLeadNoteOutbox,
   Config,
   configuredModelOptions,
   plainConfigValue,
@@ -53,6 +54,7 @@ import {
   leadBindingsForCwd,
   parseLeadSubInstruction,
   resolveWakeSessionIds,
+  startPrintPost,
   wakeSessionIds,
 } from './index.js'
 
@@ -159,10 +161,54 @@ test('composeLeadUsageNote mirrors lead task note body', () => {
   assert.equal(lastUsageLine('正文'), '')
 })
 
-test('capFinalAnswer collapses whitespace and caps at 119 characters', () => {
-  assert.equal(capFinalAnswer('  Updated\n  protocol  '), 'Updated protocol')
-  assert.equal(capFinalAnswer('x'.repeat(200)).length, 119)
+function withTempOutbox(run) {
+  const dir = mkdtempSync(join(tmpdir(), 'lead-note-outbox-'))
+  try {
+    return run(join(dir, 'lead-note-outbox.jsonl'))
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+test('lead note outbox keeps two answers written within one second', () => {
+  withTempOutbox((path) => {
+    let clock = 1000
+    const outbox = createLeadNoteOutbox({ path, now: () => clock })
+    const note = '同一终答\nlead5 1K ￥0.0000/0'
+    const first = outbox.append('lead-5a006f17', note)
+    const second = outbox.append('lead-5a006f17', note)
+    assert.equal(first.seq, 1)
+    assert.equal(second.seq, 2)
+    assert.equal(first.updatedAt, 1000)
+    assert.equal(second.updatedAt, 1001)
+    assert.deepEqual(outbox.since('lead-5a006f17', 0).map((entry) => entry.seq), [1, 2])
+    assert.deepEqual(outbox.since('lead-5a006f17', 1).map((entry) => entry.seq), [2])
+    assert.deepEqual(outbox.since('lead-5a006f17', 2), [])
+  })
+})
+
+test('lead note outbox persists unconsumed entries across reload', () => {
+  withTempOutbox((path) => {
+    const firstStore = createLeadNoteOutbox({ path, now: () => 2000 })
+    const first = firstStore.append('lead-5a006f17', '重启前终答\nlead5 2K ￥0.0001/0')
+    assert.equal(first.seq, 1)
+    const reloaded = createLeadNoteOutbox({ path, now: () => 9000 })
+    assert.deepEqual(reloaded.since('lead-5a006f17', 0).map((entry) => entry.seq), [1])
+    const second = reloaded.append('lead-5a006f17', '重启后终答\nlead5 3K ￥0.0002/0')
+    assert.equal(second.seq, 2)
+    assert.ok(second.updatedAt > first.updatedAt)
+    assert.deepEqual(reloaded.since('lead-5a006f17', 1).map((entry) => entry.seq), [2])
+  })
+})
+
+test('capFinalAnswer preserves full answer and keeps usage separate', () => {
+  assert.equal(capFinalAnswer('  Updated\n  protocol  '), 'Updated\n  protocol')
+  assert.equal(capFinalAnswer('x'.repeat(200)).length, 200)
   assert.equal(capFinalAnswer(undefined), '')
+  const payload = subagentWakePayload({ taskId: 'task-9', leadSessionId: 'root-1' }, '配置路径 C:\\Users\\user\\.dsh\\profiles\\desktop\\cordis.patch.yml', 'lead1 1658K ￥0.1080/1.54')
+  assert.equal(payload.answer, '配置路径 C:\\Users\\user\\.dsh\\profiles\\desktop\\cordis.patch.yml')
+  assert.equal(payload.usage, 'lead1 1658K ￥0.1080/1.54')
+  assert.ok(payload.text.endsWith('\nlead1 1658K ￥0.1080/1.54'))
 })
 
 test('subagentWakePayload targets lead session and never uses tba ask', () => {
@@ -323,10 +369,13 @@ test('parseSmsg keeps from/botid/platform and media markers verbatim', () => {
   assert.equal(parseSmsg('smsg(a,b,)'), null)
 })
 
-test('explicit smsg goes to IM with full msg, not lead wake or last-line answer', async () => {
+test('explicit smsg stays internal: no note/IM reply, wake lead with full msg', async () => {
   const replies = []
+  const internalWakes = []
+  const diag = []
   const recorder = createSubagentFinalRecorder({
-    wakeFn: async () => { throw new Error('smsg must not wake lead') },
+    diag: (row) => diag.push(row),
+    wakeFn: async (payload) => { internalWakes.push(payload); return true },
     replyFn: async (payload) => { replies.push(payload); return true },
   })
   recorder.remember(['qq-child'], 'task-9', 'qq-123456', 'root-1', 'mortis-chat')
@@ -335,14 +384,11 @@ test('explicit smsg goes to IM with full msg, not lead wake or last-line answer'
   await recorder.onSessionEvent(session, assistant(`先写草稿，最后输出 smsg(group-1,qq:9001,${msg})`))
   await recorder.onSessionEvent(session, assistant('这句不能当答复'))
   assert.equal(await recorder.onSessionEvent(session, completed()), true)
-  assert.equal(replies.length, 1)
-  assert.equal(replies[0].taskId, 'task-9')
-  assert.equal(replies[0].from, 'group-1')
-  assert.equal(replies[0].botid, 'qq:9001')
-  assert.equal(replies[0].platform, 'qq')
-  assert.equal(replies[0].msg, msg)
-  assert.equal(replies[0].text, msg)
-  assert.ok(replies[0].smsg.startsWith('smsg(group-1,qq:9001,'))
+  assert.equal(replies.length, 0, 'smsg must not write note or post to IM')
+  assert.equal(internalWakes.length, 1, 'smsg final still wakes lead internally')
+  assert.equal(internalWakes[0].kind, 'subagent-final')
+  assert.ok(internalWakes[0].text.includes(msg))
+  assert.ok(diag.some((row) => row.phase === 'smsg-internal-only'))
 
   const mapDir = mkdtempSync(join(tmpdir(), 'tba-final-map-'))
   const mapPath = join(mapDir, 'map.json')
@@ -396,8 +442,8 @@ test('native subagent final without task owner is not reported as a failed tba w
   rmSync(dir, { recursive: true, force: true })
 })
 
-test('settlement notice gate keeps native children and drops tba-mapped children', () => {
-  registerSettlementNoticeGate((message) => message?.source?.senderSessionId === 'tba-child')
+test('settlement notice gate keeps every child notice as internal lead event', () => {
+  registerSettlementNoticeGate(() => false)
   try {
     const sent = []
     const diag = []
@@ -405,11 +451,9 @@ test('settlement notice gate keeps native children and drops tba-mapped children
     installSubagentSettlementFilter(agent, (row) => diag.push(row))
     const notice = (id) => ({ id, source: { kind: 'subagent-settled', form: 'notice', senderSessionId: id }, content: [] })
     agent.send(notice('native-child'))
-    assert.equal(sent.length, 1, 'native settlement notice must reach lead via normal DSH delivery')
-    assert.ok(diag.some((row) => row.phase === 'subagent-settled-native-kept'))
     agent.send(notice('tba-child'))
-    assert.equal(sent.length, 1, 'tba settlement notice remains suppressed')
-    assert.ok(diag.some((row) => row.phase === 'subagent-settled-dropped-fast'))
+    assert.equal(sent.length, 2, 'all settlement notices stay in lead inbox as internal coordination')
+    assert.ok(diag.some((row) => row.phase === 'subagent-settled-native-kept'))
   } finally {
     registerSettlementNoticeGate(() => true)
   }
@@ -470,13 +514,155 @@ test('resolveLeadCwd enforces allowlist and creates missing dirs', () => {
   rmSync(root, { recursive: true, force: true })
 })
 
-test('long final answers are truncated before wake', async () => {
+test('long final answers are forwarded before wake', async () => {
   const { payloads, recorder } = harness()
   recorder.remember(['child-5'], 'task-6', 'a6', 'root-1')
   const session = subSession('child-5', 'a6')
   await recorder.onSessionEvent(session, assistant('x'.repeat(500)))
   await recorder.onSessionEvent(session, completed())
-  assert.equal(payloads[0].answer.length, 119)
+  assert.equal(payloads[0].answer.length, 500)
+})
+
+
+test('print state posts last answer to chatSid and skips note/wake fallback', async () => {
+  const calls = []
+  const fetchImpl = async (url, init = {}) => {
+    calls.push({ url, init })
+    if (url.endsWith('/api/lead/print-sessions')) {
+      return { ok: true, json: async () => ({ ok: true, sessions: [
+        { leadN: 1, sessionId: 'root-1', chatSid: 'llonebot:group:984439837' },
+      ] }) }
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true }) }
+  }
+  const diag = []
+  const result = await startPrintPost('root-1', '最终答复\nlead1 1K ￥0.001', {
+    fetchImpl, token: 'fake-token', diag: (row) => diag.push(row),
+  })
+  assert.equal(result.handled, true)
+  await result.pending
+  assert.equal(calls.length, 2)
+  assert.ok(calls[0].url.endsWith('/api/lead/print-sessions'))
+  assert.ok(calls[1].url.endsWith('/api/message/send'))
+  assert.equal(calls[1].init.method, 'POST')
+  assert.equal(calls[1].init.headers['x-tba-bridge-token'], 'fake-token')
+  const body = JSON.parse(calls[1].init.body)
+  assert.equal(body.sid, 'llonebot:group:984439837')
+  assert.ok(body.text.includes('最终答复'))
+  assert.ok(diag.some((r) => r.phase === 'print-post-sent'))
+})
+
+test('print POST failure never falls back to note or wake', async () => {
+  const calls = []
+  const fetchImpl = async (url) => {
+    calls.push(url)
+    if (url.endsWith('/api/lead/print-sessions')) {
+      return { ok: true, json: async () => ({ ok: true, sessions: [
+        { leadN: 1, sessionId: 'root-1', chatSid: 'llonebot:group:984439837' },
+      ] }) }
+    }
+    return { ok: false, status: 500, json: async () => ({ ok: false, error: 'boom' }) }
+  }
+  const diag = []
+  const result = await startPrintPost('root-1', '最终答复', { fetchImpl, token: 't', diag: (r) => diag.push(r) })
+  assert.equal(result.handled, true)
+  assert.equal(await result.pending, false)
+  assert.equal(calls.length, 2, 'no retry')
+  assert.ok(diag.some((r) => r.phase === 'print-post-failed'))
+})
+
+test('print POST fans out to every unique chatSid for the same leadN', async () => {
+  const posts = []
+  const diag = []
+  const fetchImpl = async (url, init = {}) => {
+    if (url.endsWith('/api/lead/print-sessions')) {
+      return { ok: true, json: async () => ({ ok: true, sessions: [
+        { leadN: 4, sessionId: 'root-4', chatSid: 'llonebot:group:A' },
+        { leadN: 4, sessionId: 'root-6', chatSid: 'llonebot:group:B' },
+        { leadN: 4, sessionId: 'root-6-dup', chatSid: 'llonebot:group:B' },
+        { leadN: 4, sessionId: 'root-8', chatSid: '' },
+        { leadN: 1, sessionId: 'root-1', chatSid: 'llonebot:group:C' },
+      ] }) }
+    }
+    if (url.endsWith('/api/message/send')) {
+      posts.push(JSON.parse(init.body))
+      return { ok: true, status: 200, json: async () => ({ ok: true }) }
+    }
+    throw new Error('unexpected url ' + url)
+  }
+  const result = await startPrintPost('root-4', '群发正文\nlead4 1K ￥0.001', {
+    fetchImpl, diag: (row) => diag.push(row),
+  })
+  assert.equal(result.handled, true)
+  assert.equal(await result.pending, true)
+  assert.deepEqual(posts.map((post) => post.sid), ['llonebot:group:A', 'llonebot:group:B'])
+  assert.ok(posts.every((post) => post.text.includes('群发正文')))
+  assert.equal(diag.filter((row) => row.phase === 'print-post-sent').length, 2)
+  assert.ok(diag.some((row) => row.phase === 'print-post-no-chat-sid' && row.sessionId === 'root-8'))
+  assert.ok(!diag.some((row) => row.chatSid === 'llonebot:group:C'))
+})
+
+test('one print target failure does not block other targets', async () => {
+  const posts = []
+  const diag = []
+  const fetchImpl = async (url, init = {}) => {
+    if (url.endsWith('/api/lead/print-sessions')) {
+      return { ok: true, json: async () => ({ ok: true, sessions: [
+        { leadN: 4, sessionId: 'root-4', chatSid: 'llonebot:group:A' },
+        { leadN: 4, sessionId: 'root-6', chatSid: 'llonebot:group:B' },
+      ] }) }
+    }
+    if (url.endsWith('/api/message/send')) {
+      const body = JSON.parse(init.body)
+      posts.push(body.sid)
+      if (body.sid === 'llonebot:group:A') return { ok: false, status: 500, json: async () => ({ ok: false }) }
+      return { ok: true, status: 200, json: async () => ({ ok: true }) }
+    }
+    throw new Error('unexpected url ' + url)
+  }
+  const result = await startPrintPost('root-4', '部分失败', { fetchImpl, diag: (row) => diag.push(row) })
+  assert.equal(result.handled, true)
+  assert.equal(await result.pending, false)
+  assert.deepEqual(posts, ['llonebot:group:A', 'llonebot:group:B'])
+  assert.ok(diag.some((row) => row.phase === 'print-post-failed' && row.chatSid === 'llonebot:group:A' && row.status === 500))
+  assert.ok(diag.some((row) => row.phase === 'print-post-sent' && row.chatSid === 'llonebot:group:B'))
+})
+
+test('no print subscription keeps recorder wake path unchanged', async () => {
+  const wake = []
+  const reply = []
+  const recorder = createSubagentFinalRecorder({
+    wakeFn: async (payload) => { wake.push(payload); return true },
+    replyFn: async (payload) => { reply.push(payload); return true },
+    printPoster: async () => ({ handled: false }),
+  })
+  recorder.remember(['child-print'], 'task-print', 'a1', 'root-1')
+  const session = subSession('child-print', 'a1')
+  await recorder.onSessionEvent(session, assistant('OK Done'))
+  assert.equal(await recorder.onSessionEvent(session, completed()), true)
+  assert.equal(wake.length, 1)
+  assert.equal(reply.length, 0)
+})
+
+test('subagent final never posts print or writes note; wake stays internal', async () => {
+  const wake = []
+  const reply = []
+  const diag = []
+  const printCalls = []
+  const recorder = createSubagentFinalRecorder({
+    wakeFn: async (payload) => { wake.push(payload); return true },
+    replyFn: async (payload) => { reply.push(payload); return true },
+    diag: (row) => diag.push(row),
+    printPoster: async (...args) => { printCalls.push(args); return { handled: true } },
+  })
+  recorder.remember(['child-print-2'], 'task-print-2', 'a1', 'root-1')
+  const session = subSession('child-print-2', 'a1')
+  await recorder.onSessionEvent(session, assistant('OK Done'))
+  assert.equal(await recorder.onSessionEvent(session, completed()), true)
+  assert.equal(printCalls.length, 0, 'subagent final must not call print POST')
+  assert.equal(reply.length, 0, 'subagent final must not write note')
+  assert.equal(wake.length, 1, 'lead still receives internal wake')
+  assert.ok(!diag.some((r) => r.phase === 'final-answer-print-post'))
 })
 
 test('modelSelectionFromEvents uses the latest recorded route', () => {

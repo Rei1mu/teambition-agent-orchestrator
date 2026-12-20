@@ -946,10 +946,10 @@ mod tests {
         assert!(BRIDGE_JS.contains("prompt: [{ type: 'text', text: brief }]"));
         assert!(!BRIDGE_JS.contains("SERVE_LIST_PATH"));
         assert!(BRIDGE_JS.contains("const DISPATCH_PATH = '/tba-bridge/dispatch'"));
-        // memory 侧 @bot print lead 依赖 note 镜像与 exact 路由，内嵌源必须带齐。
+        // memory 侧 @bot print lead 依赖按 sessionId(sid) 键控的 note 镜像与 exact 路由，内嵌源必须带齐。
         assert!(BRIDGE_JS.contains("const NOTE_PATH = '/tba-bridge/note'"));
         assert!(BRIDGE_JS.contains("path: NOTE_PATH, handler: noteHandler"));
-        assert!(BRIDGE_JS.contains("setLeadNoteMirror(key, composeLeadUsageNote(content, line))"));
+        assert!(BRIDGE_JS.contains("setLeadNoteMirror(sid, composeLeadUsageNote(content, line))"));
     }
 
     #[test]

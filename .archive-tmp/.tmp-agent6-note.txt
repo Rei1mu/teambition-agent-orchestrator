@@ -1,0 +1,9 @@
+## 实现结果（agent-6）
+- 实现裸 `tba sub` 启动时 ensure lead；`tba sub <claim_id> --agent-tag agent-N` 派活路径也 ensure lead。
+- 同项目只保留一条活动 lead:；非当前会话的旧 lead 转「已完成」归档，不硬删 Teambition；别的项目不受影响。
+- lead 状态机与文案统一：sub/lead start 建为进行中，普通 ask -q 进待回复，ask --done 收尾提问进已解决，回 1 整批转已完成；已解决仍可 reply + events 继续回复。
+- P0 回归修复：裸 sub 启动 ensure lead 包 catch_unwind，单条旧 lead 归档失败也隔离；任何 ensure/归档失败只警告，不终止常驻监听。
+- 测试：新增项目唯一 lead 归档、状态机、文案断言；cargo test 229 passed。
+- 验证：cargo +stable-x86_64-pc-windows-msvc build --release --offline 成功；cargo test 成功；npm run check --prefix dsh-tba-bridge 成功。
+- 实测：release 二进制前台超时仍 running；后台 Start-Process 8 秒仍 running；部署后 C:\Users\user\tba\tba.exe 后台 8 秒仍 running，日志显示归档旧 lead + 启动建 lead 后继续监听。
+- 部署：已复制 tba.exe 与 tbagui.exe 到 C:\Users\user\tba\。未 git commit。

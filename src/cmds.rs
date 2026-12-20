@@ -650,25 +650,8 @@ fn ensure_lead_task_for_sub_startup(store: &Store, project_id: &str) -> Result<(
     Ok((lead_task_id, created))
 }
 
-// tba sub --lead N：在 lead 任务就绪后把完整绑定写到 mortis-lead MMKV。
-// 绑定失败只告警，不阻断 sub 原有监听/派活流程。
-fn bind_lead_session(store: &Store, n: u32, project_id: &str, task_id: &str) -> Result<String, String> {
-    let cwd = std::env::current_dir().map_err(|e| e.to_string())?;
-    let cwd_text = cwd.to_string_lossy().to_string();
-    let session = resolve_sub_startup_session_id(store)?;
-    let project = store
-        .load_projects_cache()
-        .into_iter()
-        .find(|(pid, _)| pid == project_id)
-        .map(|(_, name)| name)
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| project_id.to_string());
-    // MMKV 与 tasks.json 必须同时指向同一个 lead task，不能各写各的。
-    crate::ops::write_lead_task_binding_for_session(store, &session, project_id, task_id)?;
-    crate::mortis_binding::write_binding(n, &session, &cwd_text, &project, task_id)?;
-    Ok(session)
-}
-
+// tba sub --lead N 已停用绑定写入：mortis-lead 绑定统一由 mortis-memory API 承接。
+// tba sub 仅保留监听/队列维护职责，不再写 mortis-lead、不再自行生成 tba sub。
 // 裸 `tba sub` 的常驻监听：只做队列维护（绑定 lead 任务 / 归一化未完成列 /
 // 把已完成态移入列5），不再领单条任务，也不再给主会话发 task-ready wake。
 // 回 9 的汇总 wake 由 aggregator 统一发，别在这里重复。
@@ -676,7 +659,7 @@ fn subagent_watch(
     store: &Store,
     project_id: &str,
     mortis_ws: bool,
-    lead: Option<u32>,
+    _lead: Option<u32>,
 ) -> Result<(), String> {
     // 固定间隔：裸命令最短，不塞轮询开关。
     let iv = store.load_config().wait_interval_secs.max(5);
@@ -741,12 +724,7 @@ fn subagent_watch(
         match ensure_lead_task_for_sub_startup(store, project_id) {
             Ok((lead_task_id, _created)) => {
                 println!("lead_task_id: {lead_task_id}");
-                if let Some(n) = lead {
-                    match bind_lead_session(store, n, project_id, &lead_task_id) {
-                        Ok(sid) => println!("lead{n} 已绑定会话 {sid}"),
-                        Err(e) => eprintln!("警告：lead{n} 绑定失败（{e}），继续 sub 流程"),
-                    }
-                }
+                // lead 绑定已交由 mortis-memory API；tba sub 不再写 mortis-lead。
             }
             Err(e) => {
                 println!("lead_task_id: NONE");

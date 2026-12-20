@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "List agents 用量",
+    "description": "在 list_agents 工具结果末尾追加当前会话的 token 费用与积分。读取 DSH tokenUsage 投影，不发起额外模型请求；显示截至调用时的会话累计用量，不是每轮增量；无用量数据时保持原样。"
+  }
+}

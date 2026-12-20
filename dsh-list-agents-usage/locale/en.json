@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "List agents usage",
+    "description": "Appends the current session's token cost and credits to the list_agents tool result. Reads the DSH tokenUsage projection and adds no model requests. Shows session cumulative usage up to the call, not a per-turn delta; leaves the result unchanged when no usage is available."
+  }
+}

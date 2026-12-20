@@ -7,9 +7,10 @@
  *   → 两条都失败才 fallback 给活跃 root，文案按 kind 区分
  *
  *
- * smsg 主动消息链：子代理 final 中出现 smsg(from,botid,msg) 时，bridge 不再把
- * 最后一句当答复、也不 wake lead，而是把正文写进 root session 的 lead note 镜像；
- * 唯一出口是 mortis-memory 的 #print/note 推送（带 leadN+用量）。
+ * smsg(from,botid,msg) 只作为子代理 → lead 的内部协调载荷：bridge 不把正文写进
+ * lead note / #print，也不直接 POST 到聊天；子代理最后一答只落内部协调事件，
+ * 不调用 deliverOne / replyFn 的用户投递分支。harness 的 settlement notice 保留给 lead。
+ * 用户可见侧只保留 lead/root 自己的 final（root turn/end 的 print POST）。
  * from=来源群/用户号；botid=Koishi bot key "<platform>:<selfId>"，platform 即平台语义。
  * msg 原样保留 [pic=<hash>.<jpg/png/gif>] / [video=<name>] / [audio=<name>] 标记。
  *
@@ -661,15 +662,101 @@ export function resolveWakeBrief(payload, isChat, tag, localId, title) {
 
 const leadAssistantText = new Map()
 const leadUserText = new Map()
-// 每轮 lead 备注的镜像，供 GET /tba-bridge/note 读取；与 tba lead-usage 写入的 note 同格式。
-const leadNoteMirror = new Map()
-// note 版本的秒级时间戳：mortis-memory 用它过滤启动前旧备注，缺失会按 0 误判为旧。
-const leadNoteUpdatedAt = new Map()
-function setLeadNoteMirror(key, note) {
-  const prev = leadNoteMirror.get(key)
-  leadNoteMirror.set(key, note)
-  if (prev !== note || !leadNoteUpdatedAt.has(key)) {
-    leadNoteUpdatedAt.set(key, Math.floor(Date.now() / 1000))
+
+// lead note 出口改成 append-only outbox：每轮终答都是独立条目，后续轮次不得覆盖前一条。
+// 落盘文件与 tba data 同目录；mortis-memory 重启后按自己的持久水位用 since=<seq> 续传。
+const LEAD_NOTE_OUTBOX_FILE = 'lead-note-outbox.jsonl'
+
+export function leadNoteOutboxPath() {
+  return join(tbaDataDir(), LEAD_NOTE_OUTBOX_FILE)
+}
+
+function readLeadNoteOutboxFile(path) {
+  const state = new Map()
+  if (!existsSync(path)) return state
+  let text = ''
+  try { text = readFileSync(path, 'utf8') } catch { return state }
+  for (const line of text.split(/\r?\n/)) {
+    if (!line.trim()) continue
+    let item
+    try { item = JSON.parse(line) } catch { continue }
+    const sid = String(item?.sessionId ?? '').trim()
+    const seq = Number(item?.seq)
+    const updatedAt = Number(item?.updatedAt)
+    const note = String(item?.note ?? '')
+    if (!sid || !Number.isSafeInteger(seq) || seq <= 0 || !note) continue
+    const key = safeSessionFile(sid)
+    const row = state.get(key) ?? { seq: 0, entries: [] }
+    if (row.entries.some((entry) => entry.seq === seq)) continue
+    row.entries.push({
+      sessionId: sid,
+      seq,
+      updatedAt: Number.isFinite(updatedAt) && updatedAt > 0 ? updatedAt : seq,
+      note,
+    })
+    if (seq > row.seq) row.seq = seq
+    state.set(key, row)
+  }
+  for (const row of state.values()) row.entries.sort((a, b) => a.seq - b.seq)
+  return state
+}
+
+export function createLeadNoteOutbox({ path = leadNoteOutboxPath(), now = () => Date.now() } = {}) {
+  mkdirSync(dirname(path), { recursive: true })
+  const state = readLeadNoteOutboxFile(path)
+  const rowFor = (sessionId) => {
+    const key = safeSessionFile(sessionId)
+    const row = state.get(key) ?? { seq: 0, entries: [] }
+    state.set(key, row)
+    return row
+  }
+  return {
+    path,
+    append(sessionId, note) {
+      const sid = String(sessionId ?? '').trim()
+      const text = String(note ?? '')
+      if (!sid || !text) return null
+      const row = rowFor(sid)
+      const previous = row.entries[row.entries.length - 1]
+      const seq = row.seq + 1
+      const wall = Math.floor(Number(now()) || Date.now())
+      const updatedAt = Math.max(wall, Number(previous?.updatedAt ?? 0) + 1)
+      const entry = { sessionId: sid, seq, updatedAt, note: text }
+      appendFileSync(path, JSON.stringify(entry) + '\n')
+      row.seq = seq
+      row.entries.push(entry)
+      return entry
+    },
+    latest(sessionId) {
+      const row = rowFor(sessionId)
+      return row.entries[row.entries.length - 1] ?? null
+    },
+    since(sessionId, seq) {
+      const after = Number.isSafeInteger(seq) && seq > 0 ? seq : 0
+      return rowFor(sessionId).entries.filter((entry) => entry.seq > after)
+    },
+  }
+}
+
+let leadNoteOutboxInstance = null
+function leadNoteOutboxStore() {
+  if (!leadNoteOutboxInstance) leadNoteOutboxInstance = createLeadNoteOutbox()
+  return leadNoteOutboxInstance
+}
+
+function setLeadNoteMirror(sessionId, note) {
+  try {
+    return leadNoteOutboxStore().append(sessionId, note)
+  } catch {
+    return null
+  }
+}
+
+function latestLeadNoteText(sessionId) {
+  try {
+    return leadNoteOutboxStore().latest(sessionId)?.note ?? ''
+  } catch {
+    return ''
   }
 }
 
@@ -726,11 +813,10 @@ function resolveRootSessionId(session, agents) {
 
 // a19: 子代理只给最终答复，report 类命令与状态回写全由 bridge 兜底。
 // dispatch 时记住 aN / session 对应的 task_id；turn/end(completed) 时取最后一条
-// assistant 文本，截断到 119 字符，按 root sid wake lead；不再跑 tba ask。
-const FINAL_ANSWER_MAX = 119
-
+// assistant 文本，完整按 root sid wake lead；不再跑 tba ask。
+// 费用/token 状态行走 usage 字段单独投递，不参与正文截断。
 export function capFinalAnswer(text) {
-  return String(text ?? '').replace(/\s+/g, ' ').trim().slice(0, FINAL_ANSWER_MAX)
+  return String(text ?? '').trim()
 }
 
 export function isSubagentSession(session) {
@@ -761,7 +847,71 @@ export function subagentWakePayload(rec, finalAnswer, usageLine = '') {
   }
 }
 
-// wakeFn / rootSessionFor / diag 可注入，单测用假 wake 验证「最终答复 -> lead 唤醒」。
+// print 会话主动 POST：GET /api/lead/print-sessions 找当前会话的 leadN，
+// 再把同一 leadN 的所有有效 chatSid 异步 POST 到 /api/message/send。
+// 每个目标独立 POST：空 chatSid 跳过、重复 chatSid 去重；失败只写短诊断，
+// 不重试、不落队、不回 note/wake。返回 handled=true 时调用方跳过原有 note/wake 分支。
+export async function startPrintPost(sessionId, text, {
+  fetchImpl = fetch, base = 'http://127.0.0.1:51403', token = bridgeToken(),
+  diag = () => {}, timeoutMs = 3000,
+} = {}) {
+  const sid = String(sessionId ?? '').trim()
+  const body = String(text ?? '').trim()
+  if (!sid || !body) return { handled: false }
+  let sessions
+  try {
+    const res = await fetchImpl(`${base}/api/lead/print-sessions`, { signal: AbortSignal.timeout(timeoutMs) })
+    if (!res?.ok) throw new Error('HTTP ' + res?.status)
+    const json = await res.json()
+    sessions = Array.isArray(json?.sessions) ? json.sessions : []
+  } catch (error) {
+    diag({ phase: 'print-post-sessions-failed', sessionId: sid, error: String(error?.message ?? error).slice(0, 160) })
+    return { handled: false }
+  }
+  const exact = sessions.find((row) => String(row?.sessionId ?? '').trim() === sid)
+  if (!exact) return { handled: false }
+  const leadN = Number(exact?.leadN) || 0
+  const rows = leadN > 0 ? sessions.filter((row) => Number(row?.leadN) === leadN) : [exact]
+  const seen = new Set()
+  const targets = []
+  for (const row of rows) {
+    const rowSid = String(row?.sessionId ?? '').trim() || sid
+    const chatSid = String(row?.chatSid ?? '').trim()
+    if (!chatSid) {
+      diag({ phase: 'print-post-no-chat-sid', sessionId: rowSid, leadN: Number(row?.leadN) || leadN })
+      continue
+    }
+    if (seen.has(chatSid)) continue
+    seen.add(chatSid)
+    targets.push({ sessionId: rowSid, chatSid, leadN: Number(row?.leadN) || leadN })
+  }
+  if (!targets.length) return { handled: true, pending: Promise.resolve(false) }
+  const pending = (async () => {
+    const results = await Promise.all(targets.map(async (target) => {
+      try {
+        const res = await fetchImpl(`${base}/api/message/send`, {
+          method: 'POST',
+          headers: { 'content-type': 'application/json', 'x-tba-bridge-token': String(token ?? '') },
+          body: JSON.stringify({ sid: target.chatSid, text: body, to_message_id: '' }),
+          signal: AbortSignal.timeout(timeoutMs),
+        })
+        const json = res?.ok ? await res.json().catch(() => ({})) : {}
+        const ok = !!res?.ok && json?.ok !== false
+        diag({ phase: ok ? 'print-post-sent' : 'print-post-failed', sessionId: target.sessionId,
+          leadN: target.leadN, chatSid: target.chatSid, status: Number(res?.status) || 0, chars: body.length })
+        return ok
+      } catch (error) {
+        diag({ phase: 'print-post-failed', sessionId: target.sessionId, leadN: target.leadN,
+          chatSid: target.chatSid, error: String(error?.message ?? error).slice(0, 160) })
+        return false
+      }
+    }))
+    return results.every(Boolean)
+  })()
+  return { handled: true, pending }
+}
+
+// wakeFn / rootSessionFor / diag 可注入；子代理最后一答只走内部 wake，不写 print/note。
 export function createSubagentFinalRecorder({ wakeFn = async () => false, replyFn = async () => false, diag = () => {}, usageLineFor = () => '', rootSessionFor = () => '', persistPath = join(tbaDataDir(), 'subagent-final-map.json') } = {}) {
   const tasks = new Map()
   const persisted = new Map()
@@ -881,37 +1031,14 @@ export function createSubagentFinalRecorder({ wakeFn = async () => false, replyF
     if (written.size > 1000) written.clear()
     written.add(mark)
     const usageLine = String(usageLineFor(key) ?? '').trim()
-    // smsg() 不是「直发 QQ」，而是 DSH 子代理发给 mortis-memory 的内部消息：
-    // 旧链路 bridge→outbox→tba→mortis-memory→Koishi 会在 QQ 产生无用量副本，已停用；
-    // 现在 replyFn 只把正文写进 root note，由 #print 推带 leadN+用量的唯一一条。
-    // 子代理 last answer 的 lead 回报走 final-answer/wakeFn，与 smsg 无关。
+    // 子代理终答不碰用户可见出口：print POST / note outbox 只属于 lead final。
+    // smsg() 只标记子代理内部回传正文；不再写 note、不再外显给 Koishi。
     if (explicit) {
-      const payload = {
-        taskId: rec.taskId,
-        tag: rec.tag,
-        source: rec.source,
-        from: explicit.from,
-        botid: explicit.botid,
-        platform: explicit.platform,
-        msg: explicit.msg,
-        smsg: explicit.smsg,
-        text: explicit.msg,
-        sessionId: key,
-        leadSessionId: rec.leadSessionId,
-        usage: usageLine,
-      }
-      try {
-        const ok = await replyFn(payload)
-        diag({ phase: ok ? 'smsg-to-note' : 'smsg-note-failed', sessionId: key, tag: rec.tag,
-          taskId: rec.taskId, from: explicit.from, botid: explicit.botid, chars: explicit.msg.length })
-        return !!ok
-      } catch (error) {
-        diag({ phase: 'smsg-final-error', sessionId: key, taskId: rec.taskId, error: String(error?.message ?? error) })
-        return false
-      }
+      diag({ phase: 'smsg-internal-only', sessionId: key, tag: rec.tag,
+        taskId: rec.taskId, from: explicit.from, botid: explicit.botid, chars: explicit.msg.length })
     }
     // mortis-chat 没有显式 smsg：不再拿最后一句当答复，也不回灌 lead。
-    if (rec.source === 'mortis-chat') {
+    if (rec.source === 'mortis-chat' && !explicit) {
       diag({ phase: 'smsg-missing', sessionId: key, tag: rec.tag, taskId: rec.taskId })
       return false
     }
@@ -925,11 +1052,11 @@ export function createSubagentFinalRecorder({ wakeFn = async () => false, replyF
       diag({ phase: 'final-answer-no-lead', sessionId: key, taskId: rec.taskId })
       return false
     }
-    const payload = subagentWakePayload({ ...rec, leadSessionId }, answer, usageLine)
+    const payload = subagentWakePayload({ ...rec, leadSessionId }, capFinalAnswer(explicit ? explicit.msg : answer), usageLine)
     try {
       const ok = await wakeFn(payload)
       diag({ phase: ok ? 'final-answer-woken' : 'final-answer-wake-failed', sessionId: key, tag: rec.tag,
-        taskId: rec.taskId, leadSessionId, chars: answer.length })
+        taskId: rec.taskId, leadSessionId, chars: payload.answer.length })
       return !!ok
     } catch (error) {
       diag({ phase: 'final-answer-wake-failed', sessionId: key, taskId: rec.taskId, leadSessionId,
@@ -1466,13 +1593,13 @@ async function flushLeadUsage(session, diag = () => {}) {
   leadUserText.delete(key)
   leadAssistantText.delete(key)
   // 旧 note 的用量行只作为兜底：本轮无 token 增量时也要保留带 leadN 的出口。
-  const previousLine = lastUsageLine(leadNoteMirror.get(key))
+  const previousLine = lastUsageLine(latestLeadNoteText(sid))
   // lead 编号取持久绑定；已 unbind 的 leadN 会被忽略。
   const label = await leadLabelForSession(sid)
   const line = readLeadUsageLine(sid, undefined, label) || previousLine
   if (!sid || !content || !line) return
   // tba lead-usage 会把 content + 用量行整段覆盖到 lead 任务备注；这里镜像同一段文本。
-  setLeadNoteMirror(key, composeLeadUsageNote(content, line))
+  setLeadNoteMirror(sid, composeLeadUsageNote(content, line))
   const cwd = session?.header?.cwd ?? session?.cwd
   if (!tbaProjectBinding(cwd)) {
     diag({ phase: 'lead-usage-skipped-no-tba', sid, cwd })
@@ -1838,28 +1965,24 @@ export function apply(ctx, config = {}) {
 
   const token = bridgeToken()
   const deliverOne = createDeliverOne(ctx, config, diag, logger)
+  const printPoster = (sid, text) => startPrintPost(sid, text, { token, diag })
 
 
-  // ask -> wake：最终答复不再 spawn tba ask，直接复用 /tba-bridge/wake 的投递核心回 lead。
+  // 子代理终答只落内部协调事件：保留 harness settlement notice 给 lead，
+  // 不调用 deliverOne / replyFn / printPoster 的用户投递分支。
   const finalRecorder = createSubagentFinalRecorder({
     diag,
     usageLineFor: (sid) => readSessionUsageLine(sid),
     rootSessionFor: (session) => resolveRootSessionId(session, ctx.agents ?? ctx.get?.('agents')),
-    wakeFn: (payload) => deliverOne(payload),
-    replyFn: async (payload) => {
-      const sid = String(payload.leadSessionId ?? '').trim() || String(payload.sessionId ?? '').trim()
-      if (!sid) return false
-      const label = await leadLabelForSession(sid)
-      const key = safeSessionFile(sid)
-      const line = readLeadUsageLine(sid, undefined, label) || lastUsageLine(leadNoteMirror.get(key))
-      const note = composeLeadUsageNote(payload.msg, line)
-      if (!note) return false
-      setLeadNoteMirror(key, note)
+    wakeFn: async (payload) => {
+      diag({ phase: 'subagent-final-internal', sessionId: payload?.sessionId, tag: payload?.tag,
+        taskId: payload?.taskId, chars: payload?.answer?.length ?? 0 })
       return true
     },
   })
   noteRelayFromRecorder = (payload) => finalRecorder.noteRelay(payload)
-  registerSettlementNoticeGate((message) => !!finalRecorder.find(message?.source?.senderSessionId))
+  // TBA 映射子代理的 settlement notice 是 lead 内部协调事件，保留进 inbox。
+  registerSettlementNoticeGate(() => false)
 
   // mortis wake 的任务外分支：同名 aN 复用 sendMessage，没有才 startActivation。
   // phasePrefix 只影响 diag。
@@ -2271,23 +2394,53 @@ export function apply(ctx, config = {}) {
       sendJson(res, 401, { ok: false, error: 'bad token' }); return
     }
     let queried = ''
-    try { queried = new URL(req.url || '', 'http://127.0.0.1').searchParams.get('sessionId') || '' } catch {}
+    let sinceRaw = null
+    try {
+      const url = new URL(req.url || '', 'http://127.0.0.1')
+      queried = url.searchParams.get('sessionId') || ''
+      sinceRaw = url.searchParams.get('since')
+    } catch {}
     const sid = String(queried).trim()
     if (!sid) { sendJson(res, 400, { ok: false, error: 'sessionId required' }); return }
-    const key = safeSessionFile(sid)
-    let note = leadNoteMirror.get(key)
-    if (!note) { sendJson(res, 404, { ok: false, error: 'note not found' }); return }
+    const hasSince = sinceRaw !== null
+    let since = 0
+    if (hasSince) {
+      since = Number(sinceRaw)
+      if (!Number.isSafeInteger(since) || since < 0) {
+        sendJson(res, 400, { ok: false, error: 'since must be a non-negative integer' })
+        return
+      }
+    }
+    const store = leadNoteOutboxStore()
+    const latest = store.latest(sid)
+    if (!hasSince && !latest) { sendJson(res, 404, { ok: false, error: 'note not found' }); return }
     const label = await leadLabelForSession(sid)
-    note = normalizeLeadUsageNote(note, label)
-    if (!note) {
-      leadNoteMirror.delete(key)
-      leadNoteUpdatedAt.delete(key)
-      sendJson(res, 404, { ok: false, error: 'note not found' })
+    const normalize = (note) => normalizeLeadUsageNote(note, label)
+    const latestNote = latest ? normalize(latest.note) : ''
+    if (!hasSince && !latestNote) { sendJson(res, 404, { ok: false, error: 'note not found' }); return }
+    if (!hasSince) {
+      sendJson(res, 200, {
+        ok: true,
+        sessionId: sid,
+        note: latestNote,
+        updatedAt: latest.updatedAt,
+        seq: latest.seq,
+      })
       return
     }
-    setLeadNoteMirror(key, note)
-    const updatedAt = leadNoteUpdatedAt.get(key) || Math.floor(Date.now() / 1000)
-    sendJson(res, 200, { ok: true, sessionId: sid, note, updatedAt })
+    const entries = store.since(sid, since).map((entry) => ({
+      seq: entry.seq,
+      updatedAt: entry.updatedAt,
+      note: normalize(entry.note),
+    }))
+    sendJson(res, 200, {
+      ok: true,
+      sessionId: sid,
+      entries,
+      note: latestNote,
+      updatedAt: latest?.updatedAt ?? 0,
+      seq: latest?.seq ?? 0,
+    })
   }
 
   // Web GUI 设置分区自有读写：DSH settings 不服务本 entry 时仍可编辑并持久化。
@@ -2505,7 +2658,28 @@ export function apply(ctx, config = {}) {
       return
     }
     if (event?.type === 'turn/end' && event.data?.reason?.kind === 'completed') {
-      void flushLeadUsage(session, diag)
+      void (async () => {
+        const sid = String(session?.id ?? '').trim()
+        const key = safeSessionFile(sid)
+        const content = composeLeadTurnContent(leadUserText.get(key), leadAssistantText.get(key))
+        if (sid && content) {
+          const label = await leadLabelForSession(sid)
+          const line = readLeadUsageLine(sid, undefined, label) || lastUsageLine(latestLeadNoteText(sid))
+          const text = composeLeadUsageNote(content, line)
+          let printResult
+          try { printResult = await printPoster(sid, text) } catch (error) {
+            diag({ phase: 'print-post-error', sessionId: sid, error: String(error?.message ?? error) })
+          }
+          if (printResult?.handled) {
+            if (printResult?.pending) void printResult.pending
+            leadUserText.delete(key)
+            leadAssistantText.delete(key)
+            diag({ phase: 'lead-answer-print-post', sessionId: sid, chars: text.length })
+            return
+          }
+        }
+        await flushLeadUsage(session, diag)
+      })()
       // lead 与 root 同一入口：turn/end 后按压力/冷却决定是否 /compact。
       void withClearMutex(() => maybeAutoCompact(session))
     }

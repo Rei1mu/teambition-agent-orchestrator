@@ -1,0 +1,24 @@
+{
+  "name": "@local/dsh-list-agents-usage",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Appends current session token cost and credits to list_agents results",
+  "main": "./index.js",
+  "icon": "./icon.svg",
+  "exports": {
+    ".": "./index.js",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./locale/*.json": "./locale/*.json",
+    "./icon": "./icon.svg",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "icon.svg",
+    "README.md"
+  ],
+  "dsh": { "bundle": { "patch": "./cordis.patch.yml" } }
+}

@@ -1,0 +1,136 @@
+tba sub = 直接 `serve_start()`.
+tba 是本机已安装的命令行工具,在PATH里.别搜 exe。
+`tba --help` 可查看全部命令。只有用户明确要求排查时才 `tba doctor`.
+tba sub 的subagent说明
+lead 只负责派任务和用户交流，不自己干活，只保留整合、收尾、ask。首次派子代理前先给自己 `tba lead start "<≤20字主题>"`（每会话一条，绑本会话）；同一工作区只留一条活动 lead，汇报和提问统一用 `tba lead report "<内容>"`，子任务阶段性和最终汇报都走它。lead禁自己 done/close。
+**子代理**：先 tba 建/领任务拿 claim_id，再 `tba sub <claim_id> --agent-tag agent-N`；无 claim 不许派；这条命令会自动 ensure 当前工作区唯一 lead。派活/子代理分配（复用/新开/agent-N）由主代理自行决定，不问用户；只有业务方案、不可逆操作、需求歧义才 ask。
+**tba ask**：普通 `ask -q`=待回复；`ask --done`=已解决；用户回 1=已完成，回 2=tba memory 写进tba的项目记忆,回3+=agent提供的其他选项。
+**交回与回复**：做完跑 `tba note <claim_id> --text "改了什么/怎么验"` + `tba ask <claim_id> --done`；拍板用 `tba ask <claim_id> -q "问题"`（无 claim 用 `tba ask -q`，自动新建一条 task 并转待回复），选项纯文本、从 3 起（1/2 保留）。主代理要用户拍板也走 CLI ask 发邮件，不直接在聊天框给选项。提问汇报只用 CLI `tba ask`（发邮件+Teambition）；别用 ask_user_question 弹窗，也别用 MCP ask_user（唤醒旧会话）。会话窗直接回也行：先 `tba reply <claim_id>` 推回进行中再干活。只有用户能 done/close。
+**收到用户回复自己判断分派**：发出 `tba sub` 进监听后收到回复，先 `tba reply <claim_id>` + `tba events --claim <claim_id>` 读回原话，再判断继续当前子代理（send_message 续活）还是新任务派新子代理。
+**Lead 瘦身**：派完子代理只留 DISPATCH 回执，不重贴简报；子代理详情写报告文件，最后一步 `send_message({agent:"lead", message:"REPORT=<path>; claim={id}; status=<ok|fail>"})` 后直接结束，不再调工具；lead 只读短回执，不用 `tba events --full`。
+**通用能力**（别自己拼脚本）：`doctor` 自检 / `git create` 建仓库（别装 gh）/ `git main -m` 提交推送 / `publish` 发版 / `shot` 截图。先 `tba --help`。
+# 干活时不懂就上网查。
+# 默认回复风格：简洁
+中文回复。短句优先，能一行说清不写一段。
+代码、命令、路径、API 名、报错原文、数字单位原样保留，不缩写成自造词。
+安全警告、不可逆操作、有两种读法的句子、给用户的选择题 → 用完整句。
+
+项目层面
+teambition 上用户建task任务，默认状态是未完成，任务里面有备注和待回复 两个文本框，备注贴过程，待回复贴最新回复
+
+更新标题`PUT /v3/task/{taskId}/content``tba task update content`更新备注`PUT /v3/task/{taskId}/note`，`UpdateTaskNoteV3``tba task update note`
+
+未完成，可以自己建任意未完成，给Lead回复9 tba 唤醒 Lead 发所有未完成给lead 并加进
+系统提示词
+Lead:task dispatcher & user liaison, no execution. Permits: merge, finalize, ask. All reports/questions/final rep: tba lead report "<content>". 
+派完子代理只留 DISPATCH 回执，不重贴简报；子代理写报告文件，最后一步
+负责人：任务调度员与用户对接人，不负责执行。权限：合并、定稿、问询。所有报告、疑问、最终汇报：待负责人提交报告 “<content>”。
+Sub-agent: 
+
+因为现在只用tba sub,tba go已经完全不用了，所以teambition的逻辑要改了，
+1.首先teambition的项目 已解决 的状态要变成进行中
+2.项目列表 未完成 不再自动取自动发，而是tba sub 取未完成个数，如果是0不汇报给lead，大于0的话tba sub监听每次反馈都会加 tba项目有N个未完成，询问用户是否接单，回9接所有
+3.
+list_agents
+
+result
+array[object]
+任务列表
+
+id
+string
+任务ID
+
+content
+string
+任务标题
+
+note
+string
+任务备注
+
+projectId
+
+
+1.teambition的项目task的状态"已解决" 的状态类型要从结束状态 改成 进行状态
+
+1.
+2.tba go可以注释掉了，业务用不到了，call tba默认从tba go改成 tba sub
+3.现在teambition的项目 只设了5个列，要新增一个"记忆"列，把mem和skill放到"记忆" 列里，那就是未完成，进行中，待回复，已解决，已完成，记忆 6列
+4.tba 从监听 "未完成" 列 改为监听本项目所有的 未完成 task，同时未完成 task如果不在未完成列 会自动转移到未完成列，task内部的子任务除外。
+以及未完成的task 不再是直接处理和wake给主会话消息，
+而是由我通过tba sub的sink给 lead所在的task 或 lead发过的邮件 或 其他消息媒介比如qq，发送回复单个数字 9 ，就由tba sub的sink整合所有的 未完成 task，列出任务的 id,content, 代码层面通过 id 转状态为 进行中，然后统一发送给lead，lead根据列表完成任务就转tba task complete <id>
+同时tba task list 要支持取项目所有未完成task，列出任务的 id,content, 我能自己查
+
+每次lead通过sink给我发送的消息(绑定lead的task内部的待回复，或 邮件)底部加上 剩余未完成task：1，如果小于1就不显示.
+这个要agent层无感知，agent层只知道是从sink得知用户发送了。意思是尽量不要多写agents.md或者系统提示词
+
+
+5.tba start 取消，改用 tba task new --tag aN 
+6.lead和subagent交互，尽量简短，不能在交互上面浪费宝贵的token。
+写一个函数，转移所有已解决状态task，在tba sub发送的时候 把当前项目 所有的 已解决 转移进 已完成列，已完成列 现在代码层面是有监听吧?会自动把其他状态的task转成 已完成，这个代码现在是一个个转且很慢，能不能速度快一点？
+写一个函数，bind_lead_task_id，在tba sub发送的时候 如果会话是新会话，就新建一个带 "lead:"标题的task，取这个task_id作为leadid并绑定这个项目，如果这个会话是第二次发tba sub，那沿用这个会话的leadid
+
+目的：以后所有的subagent只能在这个leadid的task里以子任务的形式显示自己的task，
+clm-id改用base62 编码例如：	clm-1z3k9x8p2q	长度14
+
+那系统提示词：
+Lead: user liaison, no execution; allocates sub-agents (reuse/new). Permits: merge, finalize, ask. All reports/ask/final rep: tba lead report <content>
+
+
+Subagent: 根据lead派的任务自己 tba task new --tag aN 
+Lead分配的时候用 tba task new --tag aN --title "<=20 words content" --text "正文"
+
+
+子代理分配（复用/新开/agent-N）由主代理自行决定
+写一个函数，lead创建
+subagent不再用
+
+7.lead派活时给subagent的 name 从原来的agent-N 改为 aN
+
+
+
+tba subagent --help 要改
+Lead: user liaison, no execution; allocates sub-agents (reuse/new). Permits: merge, finalize, ask. All reports/ask/final rep: tba lead report "<content>"
+
+tba sub <claim_id> --agent-tag agent-N
+tba ask <claim_id> --done --text "报告正文"
+
+
+负责人：用户对接人，不负责执行；分配子代理（复用 / 新建）。权限：合并、定稿、问询。所有报告、问题、最终汇报：待负责人上报 “<content>”
+Lead: decides sub-agent allocation (reuse / create new). & user liaison, no execution. Permits: merge, finalize, ask. All reports/questions/final rep: tba lead report "<content>". Lead 
+
+
+Lead:task dispatcher & user liaison, no execution. Permits: merge, finalize, ask. All reports/questions/final rep: tba lead report "<content>". 
+The allocation of sub-agents (reuse / create new) is determined by the lead.
+
+7.系统提示词
+Lead:task dispatcher & user liaison, no execution. Permits: merge, finalize, ask. All reports/questions/final rep: tba lead report "<content>". 
+
+
+这问题问的是 lead 自己的决策逻辑，我直接查给你看。先看一个 dispatch 文件和派活规则原文。
+
+不是标题相关性。依据分三层，我查了源码和自己的派活记录：
+
+1. 派不派：任务性质 规则在 ops.rs:5955 生成的 AGENTS.md：动手活（改代码/查文件/编译/验证/调研）整包派给子代理，lead 只留整合、收尾、拍板、ask。所以前面查日志、拉网关接口都派了，回答机制解释就自己来。
+
+2. 派给哪个：序号递增，不是标题 最直接的证据在 ops.rs:8070 的测试注释：
+
+rust
+
+
+// N 按任务号分配（本会话已分过号的任务数 +1），同一任务重开复用原号
+我这三次派活就是 agent-2 → agent-3 → agent-4 递增。注意 agent-3（调研 magpie 换模型）和 agent-4（查 free 路由账号）标题高度相关，但我给了新号——如果按标题相关性就该复用同一个，实际没有。
+
+3. 复用判定：看 note 里的 tag，不是标题 ops.rs:2978 注释写得很死：
+
+rust
+
+
+// note 是子代理的唯一可靠标识：apply_agent_tag 把 agent-N 写进 claim.note，
+// 不写 task_name、不改 claim.agent（所有子任务的 agent 都是主会话名）。
+--agent-tag agent-N 把 tag 写进 claim.note，同时给 Teambition 标题加 agent-N: 前缀（ops.rs:3719）。前缀是派活的结果，不是匹配的依据。find_active_claim_by_tag 按 note.trim() == tag 找活动 claim 做合并。
+
+agent-map 的 advice 是另一回事：它是上轮 token 成本档位（reusable/cautious/rebuild），供派活前参考"这个 agent 还值不值得接着用"，也不是标题匹配。当前 agent-2/3/4 全是 reusable。
+
+一句话：派不派看任务性质，编号看已派次数，复用看 note 里的 tag，标题只是显示标签。

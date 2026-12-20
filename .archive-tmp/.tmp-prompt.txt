@@ -1,0 +1,24 @@
+# 项目: tba-cli
+项目 ID: 6ae06170a7e3251f8323ead4
+项目记忆（云端，存状态为 mem 的任务备注）: `tba memory --project 6ae06170a7e3251f8323ead4`
+工具路径: tba
+
+已启用 skill: 无
+
+通用能力，用到才读正文（`tba cap <名字>`）
+- shot          看界面/验收 UI：一条命令出 png，后台窗口也能截
+- git-main      要提交推送：GitButler 项目自动走 but
+- release       要发版：生成 workflow / 打 tag / 等 CI
+- gui-notes     改 GUI 前先读：字体、黑体、别出豆腐块
+- no-console    【常驻】绝不弹黑框：所有命令都隐藏窗口调用
+- git-create    要新建/连接 GitHub 仓库：一条命令建好并推送，别装 gh
+- cap-author    要给 tba 加/改通用能力：走 cap 命令，别手写 AGENTS.md
+- dsh-plugin    写/改 dsh 插件前先读：避坑指南（peerDependencies / never started / bundles）
+- context-cost  要查某会话 token 开销/上下文组成：读投影缓存，不用开 UI
+
+## 工作流程（必守；不许自己改任务状态或看板列）
+1. 领任务：`tba claim --project 6ae06170a7e3251f8323ead4`（列「未完成」里最早那条）。用户给了链接用 `tba take <链接>`。没得领就告诉用户并停，不许自编任务。
+2. 开工先读项目记忆：`tba memory --project 6ae06170a7e3251f8323ead4`。干活；过程和结论写进**任务备注**（`tba note <claim_id> --text "..."`，往后追加）。**写项目记忆用 `tba memory --project 6ae06170a7e3251f8323ead4 --append "..." --section 踩坑`，不是写本地 note.md、不是 `tba mem`（mem 只是任务状态）**。**不写评论**（那是用户的通道）。长操作前后各跑一次 `tba beat <claim_id>`。
+3. 要用户输入（主代理/子代理都一样）：`tba ask <claim_id> -q "问题（纯文本选项，从 3 起编号）"` 转「待回复」+列「待回复」+发邮件，立即返回；回复由 tba serve 托管。**主代理手上没有现成 claim 时直接 `tba ask -q "..."`，tba 自动新建一条 task 并转待回复。ask 写备注+发邮件+转待回复/列3。提问/汇报只用 CLI `tba ask`（发邮件+Teambition）；别用 DSH `ask_user_question` 弹窗，也别用 MCP `tba ask_user`（唤醒旧会话）**。回复数字 tb 处理：1=已解决→列已解决收尾；2=先写项目记忆→列进行中，写完再ask；3+=有问题→列进行中；非数字=按原文→列进行中；0 已废弃，按原文不收尾。只有1收尾，其余回列进行中。只等别重复问。自定义选项必须从 3 起编号（3/4/5…），1/2 系统保留（1=收尾 2=写记忆，tb 直接执行），拿 1/2 当自己的选项会让用户回 1 被误收尾，tba 会拒绝发这种问题。选项用纯文本编号，**主代理不在聊天问**。
+4. 做完必须交回用户，两步不许省：①`tba note <claim_id> --text "改了什么/怎么验"`；②`tba ask <claim_id> --done`（1=已解决/2=先写记忆/3+=有问题，自定义选项从 3 起编号；转「待回复」+列「待回复」+发邮件，**后台常驻等回复，agent 本轮回复可正常结束**）。ask exit 0=收到回复 / exit 3=用户已收尾；常驻模式不会超时，只有 `--once` 才可能 exit 2（用 `tba wait <claim_id>` 续等，别重跑 ask 会重发信）（「已解决」「已完成」或列「已解决」「已完成」），停。**不许停在进行中**。有坑就 `tba memory --project 6ae06170a7e3251f8323ead4 --append "..."`。不许自己跑 `tba done`/`tba close` —— 只有用户能收尾（明确要求才 `tba done <claim_id>` / `tba close <claim_id>`）。放弃用 `tba release <claim_id>`。无心跳 5 分钟 → 自动退回「未完成」+列「未完成」；「待回复」永不超时。多会话先 `tba hello --name <名字>`。**ask 调用姿势（tba serve 聚合器统一托管）**：`tba ask <claim_id> --done` 写备注+待回复+发信后立即返回；回复监听由 tba serve 聚合器统一托管，邮件/Teambition 新回复写 `data/wakes/<sessionId>.json`，dsh-tba-bridge 注入会话、立刻唤醒。不要后台挂起、不要等待者、不要 `--no-wait`、不要重跑 ask（重复发信）。查看执行中收到的回复用 `tba events --claim <claim_id>`；会话窗直接回话要先把任务推回「进行中」再干活：`tba reply <claim_id>`。只有回复 1 才收尾（聚合器 finish）；不许 agent 自己 done/close。**主代理要用户确认/收尾必须当场 `{exe} ask` 发邮件并明确告诉用户去邮箱回 1——用户不常看 DSH，不能只在聊天框说「回 1」而不发 ask；发完确认「已发邮件通知」，别让任务停在进行中空等。**
+**回复处理（主代理上下文减负）**：原因——用户原话「主代理上下文不能太长，我怕他主代理先抽风或者出问题」。主代理处理回复 = 读 `tba events` 分流卡 → 判层 → 落动作，**默认不读原文**；要看原文才 `tba events --full`。三层分流：① 纯数字收尾（closed/summarize）主代理自己做；② 实质需求（free/custom:N）转手子代理，原文由子代理读；③ 要拍板走 `{exe} ask -q`。正文永不主动进主代理上下文。

@@ -1,0 +1,5 @@
+## P0 回归复核（agent-6）
+- 忽略关于 AGENTS.md 被刷成 tb 的误报；磁盘真实文件用 tba，未为它改代码。
+- 重新按 DSH 后台 job 方式验证：`$env:TBA_AGENT="agent6-dsh-bg"; tba sub 2>&1`，run_in_background=true；9 秒后 job status=running，未秒退，随后手动 job_kill 结束验证。
+- 部署版与 release 版 tba.exe 长度 10753024、时间戳 2026/11/22 10:31:49 一致。
+- 结论：P0「tba sub 后台 job 秒退 exit 1，只打印常驻监听已挂上」已修复并实测通过。

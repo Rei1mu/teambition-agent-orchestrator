@@ -7368,10 +7368,10 @@ const ULTRACAVE_BODY: &str = "中文回复\n";
 // 只放文案；begin/end 标记与版本指纹由生成器包在外面。
 // 新子代理省略 --tag：tba 自动分配递增 aN 并跳过其它 session 的旧 tag。
 // 老入口块靠这个哨兵触发一次刷新（版本不变也要生效）。
-const ENTRY_TAG_SENTINEL: &str = "system auto-forwards your last answer unless you";
-const ENTRY_BODY: &str = r#"Delegate all to subagents; lead coordinates, closes, reports only. No code read/edit or non-tba commands except trivial fixes. tba on PATH, skip exe search; websearch if unsure or docs missing. If doubt, choices, irreversible acts, ask user via `tba ask -q "..."`. Start options at 3; 1,2 reserved for system.
+const ENTRY_TAG_SENTINEL: &str = "aN/xx大师 tag by relevance";
+const ENTRY_BODY: &str = r#"tba on PATH, skip exe search; websearch if unsure or docs missing. If doubt, choices, irreversible acts, ask user via `tba ask -q "..."`. Start options at 3; 1,2 reserved for system.
 
-Lead: final answer ≤200 chars. Run `tba agent-map`, then call `tba_dispatch({tag,title,brief})` with aN tag by relevance; reuse tag to resume. No manual direct subagent calls, no detail files. Fix trivial issues in lead.
+Lead: Delegate all to subagents; lead coordinates, closes, reports only. No code read/edit or non-tba commands except trivial fixes. Before dispatch, run `tba agent-map` and then call `tba_dispatch({tag,title,brief})` with aN/xx大师 tag by relevance; reuse tag to resume. No manual direct subagent calls, no detail files. Fix trivial issues in lead. final answer ≤200 chars.
 
 Subagent: system auto-forwards your last answer unless you `send_message` to peers; keep the last answer brief."#;
 
@@ -9380,7 +9380,7 @@ pub mod tests {
         assert!(s.contains("Fix trivial issues in lead."), "缺英文规则「直接修小 bug」: {s}");
         assert!(s.contains("ask user via `tba ask -q \"...\"`. Start options at 3; 1,2 reserved for system."), "缺英文规则「ask -q 短指令」: {s}");
         assert!(!s.contains("use tba ask <aN>"), "旧的带 aN ask 指令还在: {s}");
-        assert!(s.contains("Lead: final answer ≤200 chars."), "缺英文规则「lead 结论长度」: {s}");
+        assert!(s.contains("final answer ≤200 chars."), "缺英文规则「lead 结论长度」: {s}");
         assert!(!s.contains("用户回 1=已完成"), "入口不该再有回 1 状态规则: {s}");
         assert!(!s.contains("普通 `ask -q`=待回复"), "入口不该再有 ask 状态规则: {s}");
     }
@@ -9735,7 +9735,7 @@ pub mod tests {
     #[test]
     fn dispatch_advice_english_sentence_present() {
         const EN: &str = "Run tba agent-map before dispatch; assign by advice & sub-agent relevance";
-        const ENTRY_EN: &str = "Run `tba agent-map`, then call `tba_dispatch({tag,title,brief})` with aN tag by relevance";
+        const ENTRY_EN: &str = "Before dispatch, run `tba agent-map` and then call `tba_dispatch({tag,title,brief})` with aN/xx大师 tag by relevance";
 
         // 子代理简报（派活一步到位 template）
         let store = tmp_store("dispatch-advice-brief");
@@ -9844,7 +9844,8 @@ pub mod tests {
         assert!(!entry.contains("只写备注+改状态"), "入口块不该再有旧汇报口径: {entry}");
         assert!(!entry.contains("转待回复"), "入口块不该再有 -q 转待回复长句: {entry}");
         assert!(entry.contains("Delegate all to subagents"), "入口块缺 lead 派活英文句: {entry}");
-        assert!(entry.contains("Lead: final answer ≤200 chars."), "入口块缺 lead 结论长度句: {entry}");
+        assert!(entry.contains("Lead: Delegate all to subagents"), "入口块缺 lead 派活英文句: {entry}");
+        assert!(entry.contains("final answer ≤200 chars."), "入口块缺 lead 结论长度句: {entry}");
         assert!(entry.contains("Subagent: system auto-forwards your last answer unless you `send_message` to peers; keep the last answer brief."), "入口块缺 subagent 结论规则: {entry}");
         assert!(!entry.contains("conclusion only, send to lead."), "入口块仍要求 send_message: {entry}");
         assert!(!entry.contains("status <aN>") && !entry.contains("report <aN>"), "入口块仍让 lead 用 status/report 取结论: {entry}");
